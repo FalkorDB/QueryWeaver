@@ -345,6 +345,11 @@ def parse_response(response: str) -> Dict[str, Any]:
                     escaped = True
                 elif char == '"':
                     in_string = False
+                elif char in '\r\n':
+                    # JSON strings cannot span lines, so drop this candidate
+                    in_string = False
+                    depth = 0
+                    start_idx = None
                 continue
 
             if depth > 0 and char == '"':
@@ -355,7 +360,7 @@ def parse_response(response: str) -> Dict[str, Any]:
                 if depth == 0:
                     start_idx = i
                 depth += 1
-            elif char == '}':
+            elif char == '}' and depth > 0:
                 depth -= 1
                 if depth == 0 and start_idx is not None:
                     json_blocks.append(response[start_idx:i+1])
