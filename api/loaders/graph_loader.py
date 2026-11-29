@@ -7,6 +7,7 @@ import tqdm
 
 from api.core.db_resolver import resolve_db
 from api.embeddings import embed_off_loop, vector_size_off_loop
+from api.helpers.stored_connection import seal_connection_url
 from api.utils import generate_db_description, create_combined_description
 
 
@@ -28,8 +29,14 @@ async def load_to_graph(  # pylint: disable=too-many-arguments,too-many-position
     - relationships: A dictionary containing the relationships between entities.
     - batch_size: The size of the batch for embedding.
     - db_name: The name of the database.
+    - db_url: The connection URL, stored encrypted (see api.helpers.stored_connection).
     - db: Optional FalkorDB handle; falls back to the server singleton.
     """
+    # Sealed before any other work: a deployment that may not store the URL
+    # (no CONNECTION_ENCRYPTION_KEY outside development) fails here, before the
+    # LLM descriptions and the graph writes below.
+    stored_url = seal_connection_url(db_url) if db_url else db_url
+
     graph = resolve_db(db).select_graph(graph_id)
     # Off-loop: these are blocking network calls, and this coroutine runs
     # inside the connect/refresh streaming responses. Running them directly
@@ -75,7 +82,7 @@ async def load_to_graph(  # pylint: disable=too-many-arguments,too-many-position
             url: $url
         })
         """,
-        {"db_name": db_name, "description": db_des, "url": db_url},
+        {"db_name": db_name, "description": db_des, "url": stored_url},
     )
 
     for table_name, table_info in tqdm.tqdm(entities.items(), desc="Creating Graph Table Nodes"):

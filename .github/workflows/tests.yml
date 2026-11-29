@@ -145,5 +145,8 @@ jobs:
         TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/testdb
         TEST_MYSQL_URL: mysql://root:root@localhost:3306/testdb
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        # Not a secret: lets connect_database save URLs outside development,
+        # and runs the SDK tests through the encrypted path.
+        CONNECTION_ENCRYPTION_KEY: ci-only-connection-encryption-key-not-a-secret
       run: |
         uv run python -m pytest tests/test_sdk/ -v

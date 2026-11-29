@@ -14,6 +14,7 @@ from api.core.errors import InvalidArgumentError
 from api.core.pipeline import MESSAGE_DELIMITER, get_database_type_and_loader
 from api.loaders.base_loader import BaseLoader
 from api.core.result_models import DatabaseConnection
+from api.helpers.stored_connection import storage_problem
 
 
 class DatabaseConnectionRequest(BaseModel):
@@ -118,6 +119,14 @@ async def load_database(url: str, user_id: str, db=None):
             result = _step_start(steps_counter)
             yield _step_result(result)
 
+            # The URL is saved at the end of the load; check it can be before
+            # spending introspection and LLM calls on a load that would fail.
+            problem = storage_problem()
+            if problem:
+                logging.warning("Refusing to save a database connection: %s", problem)
+                yield _step_result({"type": "error", "message": problem})
+                return
+
             # Step 2: Determine type
             steps_counter += 1
             loader, result = _step_detect_db_type(steps_counter, url)
@@ -197,6 +206,10 @@ async def load_database_sync(url: str, user_id: str, db=None):
     _, loader = get_database_type_and_loader(url, sdk_only=True)
     if loader is None:
         raise InvalidArgumentError("Invalid database URL format. Must be PostgreSQL or MySQL.")
+
+    problem = storage_problem()
+    if problem:
+        return DatabaseConnection(database_id="", success=False, message=problem)
 
     success = False
 
