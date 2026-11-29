@@ -32,7 +32,7 @@ def _sent(monkeypatch):
 def _single(model):
     with pytest.raises(Exception):
         agent_utils.run_completion(MESSAGES, custom_model=model,
-                                   custom_api_key="key", temperature=0)
+                                   custom_api_key="key", temperature=0, max_tokens=50)
 
 
 def _batch(model):
@@ -46,6 +46,7 @@ def test_sonnet_5_5_gets_no_sampling_params_and_no_upfront_thinking(call, sent):
     call("anthropic/claude-sonnet-5-5")
 
     assert len(sent) == 1, "the request never left LiteLLM"
+    assert sent[0]["max_tokens"] == 50
     assert "temperature" not in sent[0]
     assert "top_p" not in sent[0]
     # Adaptive thinking is on when the field is absent and counts against the
