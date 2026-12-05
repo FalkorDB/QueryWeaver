@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from api.agents.utils import run_completion
 from api.config import Config
 from api.core.db_resolver import resolve_db
+from api.helpers.stored_connection import open_connection_url, resealed_if_legacy
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 # pylint: disable=broad-exception-caught
@@ -37,7 +38,16 @@ class Descriptions(BaseModel):
 
 
 async def get_db_description(graph_id: str, db=None) -> tuple[str, str]:
-    """Get the database description from the graph."""
+    """Get the database description and the usable connection URL from the graph.
+
+    The URL is stored encrypted (see ``api.helpers.stored_connection``) and is
+    returned decrypted. A plaintext URL saved before encryption existed is
+    returned as-is and re-encrypted in place when a key is configured.
+
+    Raises:
+        StoredConnectionError: The saved URL is encrypted and cannot be opened
+            with the configured key.
+    """
     graph = resolve_db(db).select_graph(graph_id)
     query_result = await graph.query(
         """
@@ -50,8 +60,40 @@ async def get_db_description(graph_id: str, db=None) -> tuple[str, str]:
         return ("No description available for this database.",
                 "No URL available for this database.")
 
-    return (query_result.result_set[0][0],
-            query_result.result_set[0][1])  # Return the first result's description
+    description, stored_url = query_result.result_set[0][0], query_result.result_set[0][1]
+    if not stored_url:
+        return description, stored_url
+
+    db_url = open_connection_url(stored_url)
+    await _reseal_legacy_url(graph, stored_url)
+    return description, db_url
+
+
+async def _reseal_legacy_url(graph, stored_url: str) -> None:
+    """Replace a plaintext URL on the ``Database`` node with its encrypted form.
+
+    Best effort: the caller already has the URL it needs, so a failure here is
+    logged and the next read tries again. Guarded on the old value so a
+    concurrent reconnect that wrote a new URL is never overwritten.
+    """
+    try:
+        sealed = resealed_if_legacy(stored_url)
+        if sealed is None:
+            return
+        await graph.query(
+            """
+            MATCH (d:Database)
+            WHERE d.url = $old
+            SET d.url = $sealed
+            """,
+            {"old": stored_url, "sealed": sealed},
+        )
+    except Exception as exc:
+        # Never log the URL itself: it carries the password.
+        logging.warning(
+            "Could not encrypt a saved plaintext connection URL: %s",
+            type(exc).__name__,
+        )
 
 
 async def get_user_rules(graph_id: str, db=None) -> str:

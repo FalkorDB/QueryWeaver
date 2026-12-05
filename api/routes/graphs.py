@@ -30,6 +30,7 @@ from api.core.pipeline import (
 )
 from api.core.errors import GraphNotFoundError, InternalError, InvalidArgumentError
 from api.graph import get_user_rules, set_user_rules
+from api.helpers.stored_connection import StoredConnectionError
 from api.auth.user_management import token_required
 from api.routes.tokens import UNAUTHORIZED_RESPONSE
 from api.routes.usage_tracking import record_query_usage_background
@@ -370,6 +371,12 @@ async def refresh_graph_schema(request: Request, graph_id: str):
             media_type="application/json",
             headers=STREAM_HEADERS,
         )
+    except StoredConnectionError as e:
+        # The saved connection cannot be decrypted with this server's key. The
+        # message names the fix and never contains the URL, so it is safe to
+        # return; 503 because the server, not the request, needs changing.
+        logging.error("Cannot open the saved connection to refresh a graph: %s", e)
+        return JSONResponse(content={"error": str(e)}, status_code=503)
     except (InternalError, InvalidArgumentError) as e:
         # Log detailed error internally, send generic message to user
         if isinstance(e, InternalError):
