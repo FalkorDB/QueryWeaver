@@ -19,8 +19,16 @@ env:
 
 jobs:
   test:
+    name: test (FalkorDB ${{ matrix.falkordb }})
     timeout-minutes: 60
     runs-on: ubuntu-latest
+
+    # Same FalkorDB versions as tests.yml: pinned 4.x and 6.x, plus `latest`.
+    # Keep the two lists in step when bumping the pins.
+    strategy:
+      fail-fast: false
+      matrix:
+        falkordb: ["v4.22.6", "6.2.1", "latest"]
     
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -100,7 +108,7 @@ jobs:
     # Start FalkorDB (Redis graph database)
     - name: Start FalkorDB
       run: |
-        docker run -d --name falkordb-test -p 6379:6379 falkordb/falkordb:latest
+        docker run -d --name falkordb-test -p 6379:6379 "falkordb/falkordb:${FALKORDB_TAG}"
         echo "Waiting for FalkorDB to be ready..."
         # Wait for FalkorDB to accept connections and be fully initialized
         for i in {1..30}; do
@@ -125,6 +133,9 @@ jobs:
         # Verify FalkorDB is accessible from host
         echo "Testing FalkorDB connectivity from host..."
         docker ps -a
+        docker exec falkordb-test redis-cli MODULE LIST
+      env:
+        FALKORDB_TAG: ${{ matrix.falkordb }}
     
     # Create CI .env so load_dotenv() finds the required variables
     - name: Create CI .env
@@ -210,7 +221,7 @@ jobs:
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       if: failure()
       with:
-        name: playwright-report
+        name: playwright-report-falkordb-${{ matrix.falkordb }}
         path: |
           playwright-report-no-ai/
           playwright-report-ai/
@@ -220,7 +231,7 @@ jobs:
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       if: failure()
       with:
-        name: test-results
+        name: test-results-falkordb-${{ matrix.falkordb }}
         path: |
           test-results-no-ai/
           test-results-ai/

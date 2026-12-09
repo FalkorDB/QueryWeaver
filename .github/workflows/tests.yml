@@ -15,11 +15,21 @@ permissions:
 
 jobs:
   unit-tests:
+    name: unit-tests (FalkorDB ${{ matrix.falkordb }})
     runs-on: ubuntu-latest
+
+    # Every FalkorDB line QueryWeaver supports gets its own run: a pinned 4.x
+    # and 6.x so results only change when this file does, plus `latest` to hear
+    # about a new release before users do. 4.x tags carry a `v` prefix, 6.x tags
+    # do not. Bump the pins when a new 4.x or 6.x release ships.
+    strategy:
+      fail-fast: false
+      matrix:
+        falkordb: ["v4.22.6", "6.2.1", "latest"]
 
     services:
       falkordb:
-        image: falkordb/falkordb:latest
+        image: falkordb/falkordb:${{ matrix.falkordb }}
         ports:
           - 6379:6379
         options: >-
@@ -68,16 +78,25 @@ jobs:
       run: |
         uv run python -m pytest tests/ -k "not e2e and not test_sdk" --verbose
 
+    # Lint does not touch FalkorDB, so one matrix leg is enough. A pinned leg,
+    # so that a broken `latest` image cannot also hide lint results.
     - name: Run lint
+      if: matrix.falkordb == '6.2.1'
       run: |
         make lint
 
   sdk-tests:
+    name: sdk-tests (FalkorDB ${{ matrix.falkordb }})
     runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        falkordb: ["v4.22.6", "6.2.1", "latest"]
 
     services:
       falkordb:
-        image: falkordb/falkordb:latest
+        image: falkordb/falkordb:${{ matrix.falkordb }}
         ports:
           - 6379:6379
         options: >-

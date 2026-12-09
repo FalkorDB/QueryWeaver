@@ -141,6 +141,7 @@ See `.env.example` for the full list.
 GitHub Actions workflows (`.github/workflows/`):
 - **tests.yml** — unit tests + lint on push/PR to main/staging
 - **playwright.yml** — dedicated Playwright E2E suite; non-AI tests always run, `@requires-ai` tests only when LLM secrets are available (secrets are unavailable for Dependabot and fork PRs)
+- Both run as a matrix over FalkorDB images: a pinned 4.x (`v4.22.6`), a pinned 6.x (`6.2.1`) and `latest`. 4.x tags carry a `v` prefix, 6.x tags do not; bump the pins in both files when a new release ships
 - **pylint.yml** — Python linting
 - **spellcheck.yml** — docs spellcheck
 - **publish-docker.yml** — build & push Docker image to DockerHub
