@@ -5,21 +5,56 @@ on:
     branches: [ main, staging ]
   pull_request:
     branches: [ main, staging ]
+  # Nightly run against the unreleased `edge` image, so a FalkorDB change that
+  # breaks QueryWeaver shows up the next morning rather than after a release.
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      falkordb_image_tag:
+        description: "FalkorDB Docker image tag to test against (defaults to latest)"
+        required: false
+        default: "latest"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # The event name keeps the nightly and manual runs out of the push group for
+  # `staging`: otherwise a merge would cancel the nightly (raising a false
+  # alert) and the nightly would cancel the merge's run.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  # Single source of truth for the FalkorDB image tag. It cannot be a plain
+  # `env:` variable because GitHub does not allow the `env` context in
+  # `jobs.<id>.services.<id>.image`, so it is resolved once here and read via
+  # `needs.falkordb-version.outputs.version`.
+  falkordb-version:
+    name: Resolve FalkorDB version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - id: resolve
+        env:
+          # `latest` for pushes and pull requests, `edge` for the nightly run,
+          # the chosen tag on manual dispatch.
+          FALKORDB_VERSION: ${{ github.event.inputs.falkordb_image_tag || (github.event_name == 'schedule' && 'edge' || 'latest') }}
+        run: |
+          echo "Testing against falkordb/falkordb:$FALKORDB_VERSION"
+          echo "version=$FALKORDB_VERSION" >> "$GITHUB_OUTPUT"
+
   unit-tests:
     runs-on: ubuntu-latest
+    needs: falkordb-version
+    # Without this a hung suite holds the runner for GitHub's six hour default.
+    timeout-minutes: 30
 
     services:
       falkordb:
-        image: falkordb/falkordb:latest
+        image: falkordb/falkordb:${{ needs.falkordb-version.outputs.version }}
         ports:
           - 6379:6379
         options: >-
@@ -74,10 +109,12 @@ jobs:
 
   sdk-tests:
     runs-on: ubuntu-latest
+    needs: falkordb-version
+    timeout-minutes: 30
 
     services:
       falkordb:
-        image: falkordb/falkordb:latest
+        image: falkordb/falkordb:${{ needs.falkordb-version.outputs.version }}
         ports:
           - 6379:6379
         options: >-
@@ -147,3 +184,23 @@ jobs:
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       run: |
         uv run python -m pytest tests/test_sdk/ -v
+
+  # A cron job has nobody watching it: GitHub only emails whoever last touched
+  # the cron line, so a failing nightly would otherwise go unnoticed. The
+  # reporter is shared with the FalkorDB clients; `permissions` has to stay
+  # here because a called workflow can only downgrade the caller's token.
+  report-scheduled-failure:
+    name: Report scheduled failure
+    needs: [falkordb-version, unit-tests, sdk-tests]
+    # `cancelled` as well as `failure`: a job stopped by its own timeout
+    # reports `cancelled`, and a nightly that hangs is exactly the case this
+    # alert exists for.
+    if: ${{ always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    permissions:
+      issues: write
+    # Pinned, and only the one secret it declares is passed: a mutable ref plus
+    # `secrets: inherit` would let a later upstream change run with this repo's
+    # secrets. Dependabot (github-actions) keeps the pin current.
+    uses: FalkorDB/.github/.github/workflows/report-scheduled-failure.yml@7d9aa6cc66efe49b6f946cd3f567a0187be61ae5 # 2026-10-20
+    secrets:
+      DRIVERS_GOOGLE_CHAT_WEBHOOK_URL: ${{ secrets.DRIVERS_GOOGLE_CHAT_WEBHOOK_URL }}
