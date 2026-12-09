@@ -14,18 +14,36 @@ permissions:
   contents: read
 
 jobs:
+  # FalkorDB has no tag that tracks the newest 4.x or 6.x release, so look the
+  # versions up on Docker Hub at the start of every run (see the script).
+  falkordb-versions:
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.resolve.outputs.tags }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+        sparse-checkout: .github/scripts
+
+    - name: Resolve newest FalkorDB 4.x and 6.x tags
+      id: resolve
+      run: |
+        tags=$(python3 .github/scripts/falkordb_tags.py)
+        echo "Testing against FalkorDB images: $tags"
+        echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
   unit-tests:
     name: unit-tests (FalkorDB ${{ matrix.falkordb }})
     runs-on: ubuntu-latest
 
-    # Every FalkorDB line QueryWeaver supports gets its own run: a pinned 4.x
-    # and 6.x so results only change when this file does, plus `latest` to hear
-    # about a new release before users do. 4.x tags carry a `v` prefix, 6.x tags
-    # do not. Bump the pins when a new 4.x or 6.x release ships.
+    needs: falkordb-versions
+    # One run per FalkorDB line QueryWeaver supports: the newest 4.x, the newest
+    # 6.x and `latest`, as resolved by the falkordb-versions job.
     strategy:
       fail-fast: false
       matrix:
-        falkordb: ["v4.22.6", "6.2.1", "latest"]
+        falkordb: ${{ fromJSON(needs.falkordb-versions.outputs.tags) }}
 
     services:
       falkordb:
@@ -78,10 +96,10 @@ jobs:
       run: |
         uv run python -m pytest tests/ -k "not e2e and not test_sdk" --verbose
 
-    # Lint does not touch FalkorDB, so one matrix leg is enough. A pinned leg,
-    # so that a broken `latest` image cannot also hide lint results.
+    # Lint does not touch FalkorDB, so one matrix leg is enough: the 6.x one,
+    # rather than `latest`, so a broken new release cannot also hide lint results.
     - name: Run lint
-      if: matrix.falkordb == '6.2.1'
+      if: startsWith(matrix.falkordb, '6.')
       run: |
         make lint
 
@@ -89,10 +107,11 @@ jobs:
     name: sdk-tests (FalkorDB ${{ matrix.falkordb }})
     runs-on: ubuntu-latest
 
+    needs: falkordb-versions
     strategy:
       fail-fast: false
       matrix:
-        falkordb: ["v4.22.6", "6.2.1", "latest"]
+        falkordb: ${{ fromJSON(needs.falkordb-versions.outputs.tags) }}
 
     services:
       falkordb:

@@ -18,17 +18,37 @@ env:
 
 
 jobs:
+  # FalkorDB has no tag that tracks the newest 4.x or 6.x release, so look the
+  # versions up on Docker Hub at the start of every run (see the script).
+  falkordb-versions:
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.resolve.outputs.tags }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+        sparse-checkout: .github/scripts
+
+    - name: Resolve newest FalkorDB 4.x and 6.x tags
+      id: resolve
+      run: |
+        tags=$(python3 .github/scripts/falkordb_tags.py)
+        echo "Testing against FalkorDB images: $tags"
+        echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
   test:
     name: test (FalkorDB ${{ matrix.falkordb }})
     timeout-minutes: 60
     runs-on: ubuntu-latest
 
-    # Same FalkorDB versions as tests.yml: pinned 4.x and 6.x, plus `latest`.
-    # Keep the two lists in step when bumping the pins.
+    needs: falkordb-versions
+    # Same FalkorDB versions as tests.yml: the newest 4.x, the newest 6.x and
+    # `latest`, as resolved by the falkordb-versions job.
     strategy:
       fail-fast: false
       matrix:
-        falkordb: ["v4.22.6", "6.2.1", "latest"]
+        falkordb: ${{ fromJSON(needs.falkordb-versions.outputs.tags) }}
     
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
