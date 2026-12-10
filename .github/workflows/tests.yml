@@ -12,49 +12,61 @@ on:
   workflow_dispatch:
     inputs:
       falkordb_image_tag:
-        description: "FalkorDB Docker image tag to test against (defaults to latest)"
+        description: "FalkorDB Docker image tag to test against (leave empty for the newest 4.x, 6.x and latest)"
         required: false
-        default: "latest"
+        default: ""
 
 concurrency:
   # The event name keeps the nightly and manual runs out of the push group for
   # `staging`: otherwise a merge would cancel the nightly (raising a false
-  # alert) and the nightly would cancel the merge's run.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # alert) and the nightly would cancel the merge's run. Manual runs are keyed
+  # by run id so two of them on the same ref (say, two tags) both finish.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  # Single source of truth for the FalkorDB image tag. It cannot be a plain
-  # `env:` variable because GitHub does not allow the `env` context in
-  # `jobs.<id>.services.<id>.image`, so it is resolved once here and read via
-  # `needs.falkordb-version.outputs.version`.
-  falkordb-version:
-    name: Resolve FalkorDB version
+  # FalkorDB has no tag that tracks the newest 4.x or 6.x release, so look the
+  # versions up on Docker Hub at the start of every run (see the script). The
+  # nightly tests only `edge`, and a manual run only the tag it was given.
+  falkordb-versions:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.resolve.outputs.version }}
+      tags: ${{ steps.resolve.outputs.tags }}
     steps:
-      - id: resolve
-        env:
-          # `latest` for pushes and pull requests, `edge` for the nightly run,
-          # the chosen tag on manual dispatch.
-          FALKORDB_VERSION: ${{ github.event.inputs.falkordb_image_tag || (github.event_name == 'schedule' && 'edge' || 'latest') }}
-        run: |
-          echo "Testing against falkordb/falkordb:$FALKORDB_VERSION"
-          echo "version=$FALKORDB_VERSION" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+        sparse-checkout: .github/scripts
+
+    - name: Resolve FalkorDB tags
+      id: resolve
+      env:
+        FALKORDB_IMAGE_TAG: ${{ github.event.inputs.falkordb_image_tag || (github.event_name == 'schedule' && 'edge' || '') }}
+      run: |
+        tags=$(python3 .github/scripts/falkordb_tags.py)
+        echo "Testing against FalkorDB images: $tags"
+        echo "tags=$tags" >> "$GITHUB_OUTPUT"
 
   unit-tests:
+    name: unit-tests (FalkorDB ${{ matrix.falkordb }})
     runs-on: ubuntu-latest
-    needs: falkordb-version
+
+    needs: falkordb-versions
     # Without this a hung suite holds the runner for GitHub's six hour default.
     timeout-minutes: 30
+    # One run per FalkorDB line QueryWeaver supports: the newest 4.x, the newest
+    # 6.x and `latest`, as resolved by the falkordb-versions job.
+    strategy:
+      fail-fast: false
+      matrix:
+        falkordb: ${{ fromJSON(needs.falkordb-versions.outputs.tags) }}
 
     services:
       falkordb:
-        image: falkordb/falkordb:${{ needs.falkordb-version.outputs.version }}
+        image: falkordb/falkordb:${{ matrix.falkordb }}
         ports:
           - 6379:6379
         options: >-
@@ -103,18 +115,54 @@ jobs:
       run: |
         uv run python -m pytest tests/ -k "not e2e and not test_sdk" --verbose
 
+  # Lint does not touch FalkorDB, so it runs once, in its own job: a Docker Hub
+  # lookup failure, an unhealthy FalkorDB image or a failing test leg cannot
+  # hide its results.
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.12'
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: "0.7.12"
+        prune-cache: true
+
+    - name: Install dependencies
+      run: |
+        uv sync --locked --all-extras
+
+    - name: Install frontend dependencies
+      run: |
+        (cd app && npm ci)
+
     - name: Run lint
       run: |
         make lint
 
   sdk-tests:
+    name: sdk-tests (FalkorDB ${{ matrix.falkordb }})
     runs-on: ubuntu-latest
-    needs: falkordb-version
+
+    needs: falkordb-versions
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        falkordb: ${{ fromJSON(needs.falkordb-versions.outputs.tags) }}
 
     services:
       falkordb:
-        image: falkordb/falkordb:${{ needs.falkordb-version.outputs.version }}
+        image: falkordb/falkordb:${{ matrix.falkordb }}
         ports:
           - 6379:6379
         options: >-
@@ -176,12 +224,38 @@ jobs:
         echo "FASTAPI_SECRET_KEY=test-secret-key" >> .env
         echo "FALKORDB_URL=redis://localhost:6379" >> .env
 
+    # The nightly has to run the whole suite: without an LLM key the
+    # `has_llm_key` tests skip and the run stays green while testing only part
+    # of the SDK. Forks running the schedule have no secrets, so this is
+    # limited to this repository.
+    - name: Check for LLM credentials
+      if: github.event_name == 'schedule' && github.repository == 'FalkorDB/QueryWeaver'
+      run: |
+        if [ -n "$OPENAI_API_KEY" ]; then
+          echo "OPENAI_API_KEY is available"
+        elif [ -n "$AZURE_API_KEY" ] && [ -n "$AZURE_API_BASE" ] && [ -n "$AZURE_API_VERSION" ]; then
+          echo "Azure OpenAI credentials are available"
+        else
+          echo "::error::No LLM credentials on the scheduled run, so the LLM SDK tests would be skipped"
+          exit 1
+        fi
+      env:
+        OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
+        AZURE_API_BASE: ${{ secrets.AZURE_API_BASE }}
+        AZURE_API_VERSION: ${{ secrets.AZURE_API_VERSION }}
+
     - name: Run SDK tests
       env:
         FALKORDB_URL: redis://localhost:6379
         TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/testdb
         TEST_MYSQL_URL: mysql://root:root@localhost:3306/testdb
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        # Azure is the fallback provider when OPENAI_API_KEY is empty. It is
+        # passed to the nightly only, so push and PR runs are unchanged.
+        AZURE_API_KEY: ${{ github.event_name == 'schedule' && secrets.AZURE_API_KEY || '' }}
+        AZURE_API_BASE: ${{ github.event_name == 'schedule' && secrets.AZURE_API_BASE || '' }}
+        AZURE_API_VERSION: ${{ github.event_name == 'schedule' && secrets.AZURE_API_VERSION || '' }}
       run: |
         uv run python -m pytest tests/test_sdk/ -v
 
@@ -191,11 +265,12 @@ jobs:
   # here because a called workflow can only downgrade the caller's token.
   report-scheduled-failure:
     name: Report scheduled failure
-    needs: [falkordb-version, unit-tests, sdk-tests]
+    needs: [falkordb-versions, unit-tests, lint, sdk-tests]
     # `cancelled` as well as `failure`: a job stopped by its own timeout
     # reports `cancelled`, and a nightly that hangs is exactly the case this
-    # alert exists for.
-    if: ${{ always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    # alert exists for. Limited to this repository so a fork that turns on
+    # schedules does not open issues of its own.
+    if: ${{ always() && github.event_name == 'schedule' && github.repository == 'FalkorDB/QueryWeaver' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:
       issues: write
     # Pinned, and only the one secret it declares is passed: a mutable ref plus

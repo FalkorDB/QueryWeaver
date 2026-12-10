@@ -11,15 +11,16 @@ on:
   workflow_dispatch:
     inputs:
       falkordb_image_tag:
-        description: "FalkorDB Docker image tag to test against (defaults to latest)"
+        description: "FalkorDB Docker image tag to test against (leave empty for the newest 4.x, 6.x and latest)"
         required: false
-        default: "latest"
+        default: ""
 
 concurrency:
   # The event name keeps the nightly and manual runs out of the push group for
   # `staging`: otherwise a merge would cancel the nightly (raising a false
-  # alert) and the nightly would cancel the merge's run.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # alert) and the nightly would cancel the merge's run. Manual runs are keyed
+  # by run id so two of them on the same ref (say, two tags) both finish.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -28,15 +29,43 @@ permissions:
 env:
   PYTHON_VERSION: '3.12'
   NODE_VERSION: 'lts/*'
-  # `latest` for pushes and pull requests, `edge` for the nightly run, the
-  # chosen tag on manual dispatch.
-  FALKORDB_VERSION: ${{ github.event.inputs.falkordb_image_tag || (github.event_name == 'schedule' && 'edge' || 'latest') }}
 
 
 jobs:
+  # FalkorDB has no tag that tracks the newest 4.x or 6.x release, so look the
+  # versions up on Docker Hub at the start of every run (see the script). The
+  # nightly tests only `edge`, and a manual run only the tag it was given.
+  falkordb-versions:
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.resolve.outputs.tags }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+        sparse-checkout: .github/scripts
+
+    - name: Resolve FalkorDB tags
+      id: resolve
+      env:
+        FALKORDB_IMAGE_TAG: ${{ github.event.inputs.falkordb_image_tag || (github.event_name == 'schedule' && 'edge' || '') }}
+      run: |
+        tags=$(python3 .github/scripts/falkordb_tags.py)
+        echo "Testing against FalkorDB images: $tags"
+        echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
   test:
+    name: test (FalkorDB ${{ matrix.falkordb }})
     timeout-minutes: 60
     runs-on: ubuntu-latest
+
+    needs: falkordb-versions
+    # Same FalkorDB versions as tests.yml: the newest 4.x, the newest 6.x and
+    # `latest`, as resolved by the falkordb-versions job.
+    strategy:
+      fail-fast: false
+      matrix:
+        falkordb: ${{ fromJSON(needs.falkordb-versions.outputs.tags) }}
     
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -50,9 +79,10 @@ jobs:
         if [ -n "$AZURE_API_KEY" ] && [ -n "$AZURE_API_BASE" ] && [ -n "$AZURE_API_VERSION" ]; then
           echo "has-ai-secrets=true" >> "$GITHUB_OUTPUT"
           echo "AI secrets are available — full E2E suite will run"
-        elif [ "$EVENT_NAME" = "schedule" ]; then
+        elif [ "$EVENT_NAME" = "schedule" ] && [ "$REPOSITORY" = "FalkorDB/QueryWeaver" ]; then
           # The nightly has to run the whole suite: skipping the AI tests there
-          # would leave it green while testing only part of QueryWeaver.
+          # would leave it green while testing only part of QueryWeaver. Forks
+          # running the schedule have no secrets, so they skip them as before.
           echo "::error::AI secrets are missing on the scheduled run, so the AI E2E tests cannot run"
           exit 1
         else
@@ -61,6 +91,7 @@ jobs:
         fi
       env:
         EVENT_NAME: ${{ github.event_name }}
+        REPOSITORY: ${{ github.repository }}
         AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
         AZURE_API_BASE: ${{ secrets.AZURE_API_BASE }}
         AZURE_API_VERSION: ${{ secrets.AZURE_API_VERSION }}
@@ -122,8 +153,7 @@ jobs:
     # Start FalkorDB (Redis graph database)
     - name: Start FalkorDB
       run: |
-        echo "Testing against falkordb/falkordb:$FALKORDB_VERSION"
-        docker run -d --name falkordb-test -p 6379:6379 "falkordb/falkordb:$FALKORDB_VERSION"
+        docker run -d --name falkordb-test -p 6379:6379 "falkordb/falkordb:${FALKORDB_TAG}"
         echo "Waiting for FalkorDB to be ready..."
         # Wait for FalkorDB to accept connections and be fully initialized
         for i in {1..30}; do
@@ -148,6 +178,9 @@ jobs:
         # Verify FalkorDB is accessible from host
         echo "Testing FalkorDB connectivity from host..."
         docker ps -a
+        docker exec falkordb-test redis-cli MODULE LIST
+      env:
+        FALKORDB_TAG: ${{ matrix.falkordb }}
     
     # Create CI .env so load_dotenv() finds the required variables
     - name: Create CI .env
@@ -233,7 +266,7 @@ jobs:
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       if: failure()
       with:
-        name: playwright-report
+        name: playwright-report-falkordb-${{ matrix.falkordb }}
         path: |
           playwright-report-no-ai/
           playwright-report-ai/
@@ -243,7 +276,7 @@ jobs:
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       if: failure()
       with:
-        name: test-results
+        name: test-results-falkordb-${{ matrix.falkordb }}
         path: |
           test-results-no-ai/
           test-results-ai/
@@ -264,11 +297,12 @@ jobs:
   # here because a called workflow can only downgrade the caller's token.
   report-scheduled-failure:
     name: Report scheduled failure
-    needs: [test]
+    needs: [falkordb-versions, test]
     # `cancelled` as well as `failure`: a job stopped by its own timeout
     # reports `cancelled`, and a nightly that hangs is exactly the case this
-    # alert exists for.
-    if: ${{ always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    # alert exists for. Limited to this repository so a fork that turns on
+    # schedules does not open issues of its own.
+    if: ${{ always() && github.event_name == 'schedule' && github.repository == 'FalkorDB/QueryWeaver' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:
       issues: write
     # Pinned, and only the one secret it declares is passed: a mutable ref plus
