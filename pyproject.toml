@@ -25,7 +25,7 @@ classifiers = [
 # level; schema_loader/text2sql/graph use pydantic), so they must be core,
 # not optional. redis is provided transitively by falkordb.
 dependencies = [
-    "litellm>=1.83.0",
+    "litellm>=1.110.2",
     # [hiredis]: C reply parser for server replies (needs falkordb>=1.8)
     "falkordb[hiredis]>=1.8.0,<1.9.0",
     "psycopg2-binary~=2.9.12",
