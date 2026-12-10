@@ -9,9 +9,13 @@ Fails loudly rather than falling back to an old version: a silent fallback
 would report green against a release nobody asked to test.
 
 Usage: python3 .github/scripts/falkordb_tags.py  ->  ["v4.22.6", "6.2.1", "latest"]
+
+When ``FALKORDB_IMAGE_TAG`` is set (the nightly's ``edge``, or the tag chosen on
+a manual run) only that tag is printed, with no Docker Hub lookup.
 """
 
 import json
+import os
 import re
 import sys
 import time
@@ -26,6 +30,8 @@ SUPPORTED_MAJORS = {
     6: re.compile(r"^6\.(\d+)\.(\d+)$"),
 }
 ATTEMPTS = 3
+# Docker's own rule for a tag name.
+TAG_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 
 
 def _fetch_json(url: str) -> dict:
@@ -69,6 +75,12 @@ def newest_tag(major: int, pattern: re.Pattern[str]) -> str:
 
 
 def main() -> None:
+    override = os.environ.get("FALKORDB_IMAGE_TAG", "").strip()
+    if override:
+        if not TAG_PATTERN.match(override):
+            raise SystemExit(f"Not a valid Docker image tag: {override!r}")
+        print(json.dumps([override]))
+        return
     tags = [newest_tag(major, pattern) for major, pattern in SUPPORTED_MAJORS.items()]
     tags.append("latest")
     print(json.dumps(tags))

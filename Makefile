@@ -89,8 +89,8 @@ run-dev: build-dev ## Run development server
 run-prod: build-prod ## Run production server
 	uv run uvicorn api.index:app --host $${HOST:-0.0.0.0} --port $${PORT:-5000}
 
-docker-falkordb: ## Start FalkorDB in Docker for testing
-	docker run -d --name falkordb-test -p 6379:6379 falkordb/falkordb:latest
+docker-falkordb: ## Start FalkorDB in Docker for testing (FALKORDB_TAG=edge to pick the image tag)
+	docker run -d --name falkordb-test -p 6379:6379 falkordb/falkordb:$${FALKORDB_TAG:-latest}
 
 docker-stop: ## Stop test containers
 	docker stop falkordb-test || true
