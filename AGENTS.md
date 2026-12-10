@@ -139,8 +139,9 @@ See `.env.example` for the full list.
 ## CI/CD
 
 GitHub Actions workflows (`.github/workflows/`):
-- **tests.yml** — unit tests + lint on push/PR to main/staging
+- **tests.yml** — unit tests, SDK tests and lint (its own job, run once) on push/PR to main/staging
 - **playwright.yml** — dedicated Playwright E2E suite; non-AI tests always run, `@requires-ai` tests only when LLM secrets are available (secrets are unavailable for Dependabot and fork PRs)
+- Both run as a matrix over FalkorDB images: the newest 4.x, the newest 6.x and `latest`. FalkorDB has no tag that tracks a major version, so `.github/scripts/falkordb_tags.py` looks the newest `v4.x.y` / `6.x.y` tags up on Docker Hub at the start of each run (4.x tags carry a `v` prefix, 6.x tags do not); add a major version there to test it
 - **pylint.yml** — Python linting
 - **spellcheck.yml** — docs spellcheck
 - **publish-docker.yml** — build & push Docker image to DockerHub

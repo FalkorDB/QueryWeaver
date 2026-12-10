@@ -14,12 +14,40 @@ permissions:
   contents: read
 
 jobs:
-  unit-tests:
+  # FalkorDB has no tag that tracks the newest 4.x or 6.x release, so look the
+  # versions up on Docker Hub at the start of every run (see the script).
+  falkordb-versions:
     runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.resolve.outputs.tags }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+        sparse-checkout: .github/scripts
+
+    - name: Resolve newest FalkorDB 4.x and 6.x tags
+      id: resolve
+      run: |
+        tags=$(python3 .github/scripts/falkordb_tags.py)
+        echo "Testing against FalkorDB images: $tags"
+        echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+  unit-tests:
+    name: unit-tests (FalkorDB ${{ matrix.falkordb }})
+    runs-on: ubuntu-latest
+
+    needs: falkordb-versions
+    # One run per FalkorDB line QueryWeaver supports: the newest 4.x, the newest
+    # 6.x and `latest`, as resolved by the falkordb-versions job.
+    strategy:
+      fail-fast: false
+      matrix:
+        falkordb: ${{ fromJSON(needs.falkordb-versions.outputs.tags) }}
 
     services:
       falkordb:
-        image: falkordb/falkordb:latest
+        image: falkordb/falkordb:${{ matrix.falkordb }}
         ports:
           - 6379:6379
         options: >-
@@ -68,16 +96,53 @@ jobs:
       run: |
         uv run python -m pytest tests/ -k "not e2e and not test_sdk" --verbose
 
+  # Lint does not touch FalkorDB, so it runs once, in its own job: a Docker Hub
+  # lookup failure, an unhealthy FalkorDB image or a failing test leg cannot
+  # hide its results.
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.12'
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: "0.7.12"
+        prune-cache: true
+
+    - name: Install dependencies
+      run: |
+        uv sync --locked --all-extras
+
+    - name: Install frontend dependencies
+      run: |
+        (cd app && npm ci)
+
     - name: Run lint
       run: |
         make lint
 
   sdk-tests:
+    name: sdk-tests (FalkorDB ${{ matrix.falkordb }})
     runs-on: ubuntu-latest
+
+    needs: falkordb-versions
+    strategy:
+      fail-fast: false
+      matrix:
+        falkordb: ${{ fromJSON(needs.falkordb-versions.outputs.tags) }}
 
     services:
       falkordb:
-        image: falkordb/falkordb:latest
+        image: falkordb/falkordb:${{ matrix.falkordb }}
         ports:
           - 6379:6379
         options: >-
