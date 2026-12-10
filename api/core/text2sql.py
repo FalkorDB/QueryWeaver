@@ -33,6 +33,7 @@ from api.agents.healer_agent import HealerAgent
 from api.core.db_resolver import resolve_db
 from api.core.result_models import QueryAnalysis, QueryMetadata, QueryResult, RefreshResult
 from api.graph import find, get_db_description, get_user_rules
+from api.helpers.stored_connection import StoredConnectionError, storage_problem
 
 if TYPE_CHECKING:
     from falkordb.asyncio import FalkorDB
@@ -243,6 +244,22 @@ async def _emit_schema_refresh(  # pylint: disable=too-many-arguments,too-many-p
         "message": "Step 3: Schema change detected - refreshing graph...",
     }
 
+    # refresh_graph_schema drops the graph before reloading it, and the reload
+    # saves the connection URL again. Check that it can be saved first, or the
+    # refresh would delete the graph and then fail to write it back.
+    storage_issue = storage_problem()
+    if storage_issue:
+        yield {
+            **base,
+            "type": "schema_refresh",
+            "message": (
+                f"⚠️ Schema was modified but the graph was not refreshed: "
+                f"{storage_issue}"
+            ),
+            "refresh_status": "failed",
+        }
+        return
+
     refresh_success, refresh_message = await loader_class.refresh_graph_schema(
         namespaced, db_url, db=db,
     )
@@ -344,7 +361,22 @@ async def run_query(  # pylint: disable=too-many-locals,too-many-branches,too-ma
         "message": "Step 1: Analyzing user query and generating SQL...",
     }
 
-    db_description, db_url = await get_db_description(namespaced, db=db)
+    try:
+        db_description, db_url = await get_db_description(namespaced, db=db)
+    except StoredConnectionError as exc:
+        # A saved connection the server cannot decrypt is a configuration
+        # problem with a fix the user can act on; say so rather than letting
+        # it surface as a generic internal error.
+        logging.error("Cannot open the saved connection for a graph: %s", exc)
+        yield {"type": "error", "final_response": True, "message": str(exc)}
+        yield _Final(_build_query_result(
+            sql_query="", results=[],
+            ai_response=str(exc),
+            is_valid=False,
+            execution_time=time.perf_counter() - overall_start,
+            error_message=str(exc),
+        ))
+        return
     user_rules_spec = (
         await get_user_rules(namespaced, db=db) if use_user_rules else None
     )
@@ -829,6 +861,7 @@ async def _resolve_refresh_target(
     Raises:
         InvalidArgumentError: For demo graphs, which are read-only.
         InternalError: When no source URL is on record for the graph.
+        StoredConnectionError: When the saved URL cannot be decrypted.
     """
     namespaced = graph_name(user_id, graph_id)
     if is_general_graph(namespaced):
@@ -850,7 +883,7 @@ async def refresh_database_schema(user_id: str, graph_id: str, db=None):
     try:
         _, db_url = await _resolve_refresh_target(user_id, graph_id, db=db)
         return await load_database(db_url, user_id, db=db)
-    except (InvalidArgumentError, InternalError):
+    except (InvalidArgumentError, InternalError, StoredConnectionError):
         raise
     except Exception as e:
         logging.error("Error in refresh_graph_schema: %s", str(e))
@@ -871,9 +904,10 @@ async def refresh_schema_for_sdk(
 
     try:
         _, db_url = await _resolve_refresh_target(user_id, graph_id, db=db)
-    except InternalError as e:
+    except (InternalError, StoredConnectionError) as e:
         # SDK contract is to return a RefreshResult, not raise, when the URL
-        # is missing. InvalidArgumentError (demo graph) still propagates.
+        # is missing or unreadable. InvalidArgumentError (demo graph) still
+        # propagates.
         return RefreshResult(success=False, message=str(e))
 
     try:

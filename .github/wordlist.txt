@@ -129,3 +129,6 @@ SMTP
 outbox
 PendingSignup
 unconfigured
+plaintext
+unencrypted
+decrypted

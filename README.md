@@ -61,6 +61,10 @@ docker run -p 5000:5000 -it \
 > `http://localhost:5000` this command serves. Drop it (or set anything else)
 > when you put QueryWeaver behind HTTPS, so the session cookie is marked
 > `Secure`. See [Application environment](#application-environment).
+> Outside development, also set `CONNECTION_ENCRYPTION_KEY`
+> (`-e CONNECTION_ENCRYPTION_KEY=$(openssl rand -base64 32)`, then keep that
+> value), or connecting a database is refused. See
+> [Saved connections are encrypted](#saved-connections-are-encrypted).
 
 > Note: QueryWeaver supports multiple AI providers. You can use `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or `AZURE_API_KEY`. See the [AI/LLM configuration](#aillm-configuration) section for details.
 
@@ -154,7 +158,7 @@ failure in one never looks like a failure in another:
 | --- | --- | --- | --- |
 | Browser login | Who is using the app | Signed session cookie, established once by OAuth or a password | No, once the process is running |
 | API token | A script may act as a user | `Token` node in the Organizations graph, sent as `Authorization: Bearer …` | Yes |
-| Data-source connection | Access to *your* database | Supplied per request, never stored | No (it is your own database) |
+| Data-source connection | Access to *your* database | Supplied when you connect, then saved — encrypted — on the database's graph so later questions can reach it (see [Saved connections are encrypted](#saved-connections-are-encrypted)) | Yes, to read the saved connection |
 
 Because the browser login is a signed cookie, staying logged in costs no database
 round trip and survives a FalkorDB outage in an already-running process — you
@@ -172,6 +176,33 @@ change that. Logging out clears the session cookie. No API token is issued to
 the browser, so there is none to revoke — tokens are created explicitly from the
 tokens API and revoked there. (A legacy `api_token` cookie left over from an
 older release is cleared and revoked on logout too.)
+
+#### Saved connections are encrypted
+
+Connecting a database saves its connection URL — password included — on that
+database's graph, because every later question has to reach the database again.
+The URL is encrypted before it is written, with a key taken from
+`CONNECTION_ENCRYPTION_KEY`, so someone who can read FalkorDB (a backup, a
+shared instance, the FalkorDB browser) cannot read your database password from
+it. The key never lives in FalkorDB.
+
+```bash
+# Any random value of 32+ characters works; this prints 44.
+openssl rand -base64 32
+```
+
+- **With the key set**, URLs are stored encrypted and decrypted only in memory
+  when a question needs them. URLs saved by an older release are plaintext; they
+  keep working and are encrypted the next time they are used.
+- **Without the key and with `APP_ENV=development`**, URLs are stored as
+  plaintext and a warning is logged, so local runs need no extra setup.
+- **Without the key anywhere else**, connecting a new database is refused with
+  a message naming `CONNECTION_ENCRYPTION_KEY`. Databases connected before the
+  upgrade still answer questions.
+
+Keep the key stable and back it up with your other secrets. If it is lost or
+changed, saved connections can no longer be decrypted: queries against them
+return an error saying so, and those databases have to be connected again.
 
 #### Email signup is verified before the account exists
 
@@ -337,6 +368,12 @@ pip install queryweaver[dev]
 
 ### Quick Start
 
+`connect_database` saves the connection URL in FalkorDB, encrypted with
+`CONNECTION_ENCRYPTION_KEY`. Set it in the environment before connecting (or set
+`APP_ENV=development` to store it unencrypted on a local machine); without
+either, `connect_database` returns `success=False` with a message saying so. See
+[Saved connections are encrypted](#saved-connections-are-encrypted).
+
 ```python
 import asyncio
 from queryweaver import QueryWeaver
@@ -436,6 +473,7 @@ if result.requires_confirmation:
 - FalkorDB instance (local or remote)
 - OpenAI or Azure OpenAI API key (for LLM)
 - Target SQL database (PostgreSQL or MySQL)
+- `CONNECTION_ENCRYPTION_KEY` set (or `APP_ENV=development` for local use)
 
 ## Development
 

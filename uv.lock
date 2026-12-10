@@ -2464,6 +2464,7 @@ wheels = [
 name = "queryweaver"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "falkordb", extra = ["hiredis"] },
     { name = "jsonschema" },
     { name = "litellm" },
@@ -2535,6 +2536,7 @@ requires-dist = [
     { name = "aiohttp", marker = "extra == 'server'", specifier = ">=3.14.0" },
     { name = "authlib", marker = "extra == 'all'", specifier = ">=1.7,<1.10" },
     { name = "authlib", marker = "extra == 'server'", specifier = ">=1.7,<1.10" },
+    { name = "cryptography", specifier = ">=44.0.0" },
     { name = "falkordb", extras = ["hiredis"], specifier = ">=1.8.0,<1.9.0" },
     { name = "fastapi", marker = "extra == 'all'", specifier = ">=0.136.1,<0.166.0" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.136.1,<0.166.0" },
