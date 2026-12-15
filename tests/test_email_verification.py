@@ -243,9 +243,21 @@ class TestRefreshPendingSignup:
             issue = await ev.refresh_pending_signup("pending@example.com")
 
         cypher, params = graph.calls[-1]
-        assert "ticket_hash" not in cypher
+        assert "p.ticket_hash =" not in cypher
         assert "ticket_hash" not in params
         assert issue.ticket is None
+
+    @pytest.mark.asyncio
+    async def test_a_voided_signup_is_not_resent(self):
+        # Running out of guesses leaves the node for its send counters but
+        # strips the ticket, so a code mailed for it could never be redeemed.
+        graph = _FakeGraph([_result([])])
+        with _patch_graph(graph):
+            issue = await ev.refresh_pending_signup("pending@example.com")
+
+        assert not issue.issued
+        cypher, _ = graph.calls[-1]
+        assert "WHERE p.ticket_hash IS NOT NULL" in cypher
 
     @pytest.mark.asyncio
     async def test_refresh_replaces_the_previous_code(self):
@@ -368,8 +380,8 @@ class TestConsumePendingSignup:
     """Redeeming a code, and the budget of wrong guesses."""
 
     @staticmethod
-    def _row(live):
-        return [[live, "Ada", "Lovelace", "hash"]]
+    def _row(matched, live, exhausted=False, password_hash="hash", snapshot=None):
+        return [[matched, live, "Ada", "Lovelace", password_hash, exhausted, snapshot]]
 
     @pytest.mark.asyncio
     async def test_empty_code_never_reaches_the_database(self):
@@ -399,7 +411,7 @@ class TestConsumePendingSignup:
 
     @pytest.mark.asyncio
     async def test_live_code_returns_the_details_and_deletes_the_record(self):
-        graph = _FakeGraph([_result(self._row(True))])
+        graph = _FakeGraph([_result(self._row(True, True, snapshot={"code_hash": "h"}))])
         with _patch_graph(graph):
             pending, result = await ev.consume_pending_signup(
                 "new@example.com", "123456", "ticket"
@@ -408,6 +420,7 @@ class TestConsumePendingSignup:
         assert result == ev.RESULT_OK
         assert pending.email == "new@example.com"
         assert pending.full_name == "Ada Lovelace"
+        assert pending.snapshot == {"code_hash": "h"}
         cypher, params = graph.calls[0]
         # Single-use is structural: the read and the delete are one query, so a
         # replay cannot find the node no matter how the caller behaves.
@@ -418,7 +431,7 @@ class TestConsumePendingSignup:
     async def test_the_ticket_is_matched_in_the_same_query(self):
         # Otherwise re-submitting a stranger's pending signup with a password
         # of your own gets it confirmed by the address's owner.
-        graph = _FakeGraph([_result(self._row(True))])
+        graph = _FakeGraph([_result(self._row(True, True))])
         with _patch_graph(graph):
             await ev.consume_pending_signup("new@example.com", "123456", "ticket")
 
@@ -428,8 +441,7 @@ class TestConsumePendingSignup:
 
     @pytest.mark.asyncio
     async def test_the_right_code_with_the_wrong_ticket_is_refused(self):
-        # The graph matches nothing, exactly as it would for a wrong code.
-        graph = _FakeGraph([_result([]), _result([])])
+        graph = _FakeGraph([_result(self._row(False, True))])
         with _patch_graph(graph):
             pending, result = await ev.consume_pending_signup(
                 "new@example.com", "123456", "someone-elses-ticket"
@@ -439,51 +451,23 @@ class TestConsumePendingSignup:
         assert result == ev.RESULT_INVALID
 
     @pytest.mark.asyncio
-    async def test_the_attempt_limit_is_enforced_inside_the_write(self):
-        # Reading the counter first would let a burst of concurrent guesses all
-        # pass a check that only one increment ever answered for.
-        graph = _FakeGraph([_result(self._row(True))])
-        with _patch_graph(graph):
-            await ev.consume_pending_signup("new@example.com", "123456", "ticket")
-
-        cypher, params = graph.calls[0]
-        assert "p.attempts < $max_attempts" in cypher
-        assert params["max_attempts"] == ev.max_attempts()
-
-    @pytest.mark.asyncio
-    async def test_a_wrong_code_is_charged_for(self):
-        # Six digits are only enough while the number of guesses is small.
-        graph = _FakeGraph([_result([]), _result([])])
-        with _patch_graph(graph):
-            pending, result = await ev.consume_pending_signup(
-                "new@example.com", "000000", "ticket"
-            )
-
-        assert pending is None
-        assert result == ev.RESULT_INVALID
-        charge_cypher, _ = graph.calls[-1]
-        assert "p.attempts = p.attempts + 1" in charge_cypher
-
-    @pytest.mark.asyncio
-    async def test_running_out_of_guesses_destroys_the_signup(self):
-        # Guessing has to end somewhere, and ending it by deleting the record
-        # costs the attacker their target while the user just signs up again.
-        graph = _FakeGraph([_result([]), _result([[5]])])
+    async def test_a_guess_is_checked_and_charged_in_one_query(self):
+        # Two queries -- check, then charge -- let a burst of concurrent guesses
+        # all pass the check before any charge landed. One write is answered
+        # one guess at a time, each against the count the last one left.
+        graph = _FakeGraph([_result(self._row(False, True))])
         with _patch_graph(graph):
             await ev.consume_pending_signup("new@example.com", "000000", "ticket")
 
-        charge_cypher, params = graph.calls[-1]
-        assert "attempts >= $max_attempts" in charge_cypher
-        assert "DELETE p" in charge_cypher
+        assert len(graph.calls) == 1
+        cypher, params = graph.calls[0]
+        assert "p.attempts < $max_attempts" in cypher
+        assert "p.attempts + 1" in cypher
         assert params["max_attempts"] == ev.max_attempts()
 
     @pytest.mark.asyncio
-    async def test_a_failing_charge_is_not_a_free_retry_signal(self):
-        # The guess still fails; only the bookkeeping is best-effort.
-        graph = _FakeGraph([_result([])])
-        graph.query = AsyncMock(
-            side_effect=[_result([]), RuntimeError("db down")]
-        )
+    async def test_a_wrong_code_is_refused(self):
+        graph = _FakeGraph([_result(self._row(False, True))])
         with _patch_graph(graph):
             pending, result = await ev.consume_pending_signup(
                 "new@example.com", "000000", "ticket"
@@ -493,8 +477,27 @@ class TestConsumePendingSignup:
         assert result == ev.RESULT_INVALID
 
     @pytest.mark.asyncio
-    async def test_replayed_code_finds_nothing(self):
-        graph = _FakeGraph([_result([]), _result([])])
+    async def test_running_out_of_guesses_voids_the_signup_but_keeps_the_node(self):
+        # Deleting the node would take its send counters with it, and the next
+        # submission would mail the address again at once.
+        graph = _FakeGraph([_result(self._row(False, True, exhausted=True))])
+        with _patch_graph(graph):
+            pending, result = await ev.consume_pending_signup(
+                "new@example.com", "000000", "ticket"
+            )
+
+        assert pending is None
+        assert result == ev.RESULT_INVALID
+        cypher, _ = graph.calls[0]
+        assert "WHEN exhausted" in cypher
+        assert "p.ticket_hash = NULL" in cypher
+        assert "p.send_count" not in cypher
+
+    @pytest.mark.asyncio
+    async def test_a_spent_budget_finds_nothing(self):
+        # The guard in the MATCH filters the record out, so a guess made after
+        # the budget is gone is refused without touching it.
+        graph = _FakeGraph([_result([])])
         with _patch_graph(graph):
             pending, result = await ev.consume_pending_signup(
                 "new@example.com", "123456", "ticket"
@@ -502,13 +505,14 @@ class TestConsumePendingSignup:
 
         assert pending is None
         assert result == ev.RESULT_INVALID
+        assert len(graph.calls) == 1
 
     @pytest.mark.asyncio
     async def test_an_expired_code_leaves_the_record_to_be_resent(self):
         # Deleting it would strand a user who typed the right code a minute
         # late: refreshing only ever MATCHes, so the resend button on the screen
         # they are looking at would quietly do nothing.
-        graph = _FakeGraph([_result(self._row(False))])
+        graph = _FakeGraph([_result(self._row(True, False))])
         with _patch_graph(graph):
             pending, result = await ev.consume_pending_signup(
                 "new@example.com", "123456", "ticket"
@@ -517,17 +521,16 @@ class TestConsumePendingSignup:
         assert pending is None
         assert result == ev.RESULT_EXPIRED
         cypher, params = graph.calls[0]
-        assert "FOREACH (_ IN CASE WHEN live THEN [1] ELSE [] END | DELETE p)" in cypher
+        assert "CASE WHEN matched AND live THEN [1] ELSE [] END | DELETE p" in cypher
+        # The code was right, so the guess is not charged.
+        assert "CASE WHEN matched THEN p.attempts ELSE p.attempts + 1 END" in cypher
         assert params["now"] > 0
-        # The code was right, so no guess is charged -- and charging one could
-        # run the budget out and delete the record the resend needs.
-        assert len(graph.calls) == 1
 
     @pytest.mark.asyncio
     async def test_record_without_an_expiry_is_not_treated_as_eternal(self):
         # A missing expiry must fail closed, not read as "never expires". The
         # comparison in the query yields NULL, which is not true.
-        graph = _FakeGraph([_result(self._row(None))])
+        graph = _FakeGraph([_result(self._row(True, None))])
         with _patch_graph(graph):
             pending, result = await ev.consume_pending_signup(
                 "new@example.com", "123456", "ticket"
@@ -538,7 +541,7 @@ class TestConsumePendingSignup:
 
     @pytest.mark.asyncio
     async def test_record_missing_a_password_is_rejected(self):
-        graph = _FakeGraph([_result([[True, "Ada", "Lovelace", None]])])
+        graph = _FakeGraph([_result(self._row(True, True, password_hash=None))])
         with _patch_graph(graph):
             pending, result = await ev.consume_pending_signup(
                 "new@example.com", "123456", "ticket"
@@ -546,6 +549,43 @@ class TestConsumePendingSignup:
 
         assert pending is None
         assert result == ev.RESULT_INVALID
+
+
+class TestRestorePendingSignup:
+    """Putting back a redeemed signup whose account was never created."""
+
+    @pytest.mark.asyncio
+    async def test_the_record_is_put_back_only_if_none_has_replaced_it(self):
+        graph = _FakeGraph([_result([])])
+        snapshot = {"email": "new@example.com", "code_hash": "h", "attempts": 0}
+        pending = ev.PendingSignup("new@example.com", "Ada", "L", "pw", snapshot)
+        with _patch_graph(graph):
+            assert await ev.restore_pending_signup(pending)
+
+        cypher, params = graph.calls[0]
+        assert "ON CREATE SET p = $snapshot" in cypher
+        assert params["snapshot"] == snapshot
+
+    @pytest.mark.asyncio
+    async def test_nothing_to_restore_without_a_snapshot(self):
+        graph = _FakeGraph([])
+        with _patch_graph(graph):
+            assert not await ev.restore_pending_signup(
+                ev.PendingSignup("new@example.com", "Ada", "L", "pw")
+            )
+        assert not graph.calls
+
+    @pytest.mark.asyncio
+    async def test_a_failing_restore_is_swallowed(self):
+        graph = _FakeGraph([])
+        graph.query = AsyncMock(side_effect=RuntimeError("db down"))
+        pending = ev.PendingSignup("new@example.com", "Ada", "L", "pw", {"email": "x"})
+        with _patch_graph(graph):
+            assert not await ev.restore_pending_signup(pending)
+
+    def test_the_snapshot_stays_out_of_logs(self):
+        pending = ev.PendingSignup("a@b.c", "Ada", "L", "pw", {"code_hash": "secret"})
+        assert "secret" not in repr(pending)
 
 
 class TestDiscardPendingSignup:

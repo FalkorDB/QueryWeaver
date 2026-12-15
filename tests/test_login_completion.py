@@ -11,6 +11,7 @@ matter enough to pin here:
   so a failure to set it must not be reported as a successful login.
 """
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -67,6 +68,23 @@ class TestNoTokenIsMinted:
 
 class TestOutageDoesNotBlockLogin:
     """A FalkorDB outage costs the stored profile, not the ability to log in."""
+
+    @pytest.mark.asyncio
+    async def test_a_user_store_that_never_answers_still_logs_in(self, monkeypatch):
+        # Connection accepted, reply never sent: a fast failure is not the only
+        # kind of outage, and this one used to hold the login open forever.
+        hung = asyncio.Event()
+
+        async def never_answers(*_args):
+            await hung.wait()
+
+        monkeypatch.setattr(auth_module, "LOGIN_PROVISIONING_TIMEOUT_SECONDS", 0.05)
+        request = _request()
+        request.app.state.callback_handler = never_answers
+
+        await asyncio.wait_for(_complete_login(request, "google", USER_DATA), timeout=2)
+
+        assert request.session[SESSION_KEY]["provisioned"] is False
 
     @pytest.mark.asyncio
     async def test_failed_user_store_write_still_logs_in(self):
