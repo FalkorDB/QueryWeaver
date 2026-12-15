@@ -55,6 +55,16 @@ def _wrong(code: str) -> str:
     return "000000" if code != "000000" else "111111"
 
 
+def _set_clock(monkeypatch, kind: str) -> None:
+    """Make ``_now_ms`` run forward, stand still, or run backward.
+
+    Steps are tiny next to the code TTL, so no code expires because of them.
+    """
+    start, step = 1_000_000_000, {"forward": 10, "frozen": 0, "backward": -10}[kind]
+    ticks = iter(range(10_000))
+    monkeypatch.setattr(ev, "_now_ms", lambda: start + step * next(ticks))
+
+
 async def _record(graph, email="new@example.com"):
     """Every property of the pending signup, or ``None`` if there is none."""
     result = await graph.query(
@@ -387,8 +397,13 @@ class TestRedeeming:
         )
         assert result == ev.RESULT_OK
 
+    @pytest.mark.parametrize("clock", ["forward", "frozen", "backward"])
     @pytest.mark.asyncio
-    async def test_a_restore_never_overwrites_a_newer_signup(self, graph):
+    async def test_a_restore_never_overwrites_a_newer_signup(self, graph, monkeypatch, clock):
+        # The newer signup may carry an earlier or equal timestamp -- a request
+        # that read the time and then waited, or two in one millisecond. The
+        # order a restore goes by must not depend on the clock at all.
+        _set_clock(monkeypatch, clock)
         issue = await ev.start_pending_signup(
             "new@example.com", "Ada", "Lovelace", "hash"
         )
@@ -405,16 +420,17 @@ class TestRedeeming:
         assert stored["code_hash"] == ev.hash_code(newer.code)
         assert stored["password_hash"] == "hash2"
 
+    @pytest.mark.parametrize("clock", ["forward", "frozen", "backward"])
     @pytest.mark.parametrize("older_restores_first", [True, False])
     @pytest.mark.asyncio
     async def test_the_newer_of_two_failed_redemptions_is_the_one_kept(
-        self, graph, monkeypatch, older_restores_first
+        self, graph, monkeypatch, older_restores_first, clock
     ):
         # Browser A redeems, browser B then signs up and redeems too, and both
-        # account writes fail. Whichever restores first, B's signup must be the
-        # one left, or B's retry fails against A's record.
-        ticks = iter(range(1_000_000, 2_000_000, 10))  # distinct, well inside the TTL
-        monkeypatch.setattr(ev, "_now_ms", lambda: next(ticks))
+        # account writes fail. Whichever restores first, and whatever the clock
+        # said when each was issued, B's signup must be the one left, or B's
+        # retry fails against A's record.
+        _set_clock(monkeypatch, clock)
         a = await ev.start_pending_signup("new@example.com", "Ada", "L", "hash-a")
         pending_a, _ = await ev.consume_pending_signup("new@example.com", a.code, a.ticket)
         b = await ev.start_pending_signup("new@example.com", "Bea", "L", "hash-b")

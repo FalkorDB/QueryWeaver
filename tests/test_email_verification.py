@@ -59,6 +59,19 @@ class TestStartPendingSignup:
         assert issue.code not in params.values()
 
     @pytest.mark.asyncio
+    async def test_each_signup_draws_its_generation_inside_the_write(self):
+        # Restores are ordered by it, so it has to come from the database in
+        # the issuing write itself, not from a clock read beforehand.
+        graph = _FakeGraph([self._issued()])
+        with _patch_graph(graph):
+            await ev.start_pending_signup("new@example.com", "Ada", "Lovelace", "hash")
+
+        cypher, params = graph.calls[-1]
+        assert "PendingSignupSequence" in cypher
+        assert "p.generation = sequence.value" in cypher
+        assert "generation" not in params
+
+    @pytest.mark.asyncio
     async def test_only_the_ticket_hash_is_stored(self):
         # Same reasoning as the code: the ticket is the other half of the pair,
         # so a reader of the graph must not be able to lift a usable one.
@@ -568,23 +581,23 @@ class TestRestorePendingSignup:
     @pytest.mark.asyncio
     async def test_the_record_is_put_back_unless_a_newer_one_holds_the_address(self):
         graph = _FakeGraph([_result([[1]])])
-        snapshot = {"email": "new@example.com", "code_hash": "h", "last_sent_at": 42}
+        snapshot = {"email": "new@example.com", "code_hash": "h", "generation": 42}
         pending = ev.PendingSignup("new@example.com", "Ada", "L", "pw", snapshot)
         with _patch_graph(graph):
             assert await ev.restore_pending_signup(pending)
 
         cypher, params = graph.calls[0]
         assert "SET p = $snapshot" in cypher
-        assert "< $issued_at" in cypher
+        assert "< $generation" in cypher
         assert params["snapshot"] == snapshot
-        assert params["issued_at"] == 42
+        assert params["generation"] == 42
 
     @pytest.mark.asyncio
     async def test_losing_to_a_newer_signup_is_not_a_restore(self):
         # The code can never work again then, so the route must not say retry.
         graph = _FakeGraph([_result([[0]])])
         pending = ev.PendingSignup(
-            "new@example.com", "Ada", "L", "pw", {"email": "x", "last_sent_at": 42}
+            "new@example.com", "Ada", "L", "pw", {"email": "x", "generation": 42}
         )
         with _patch_graph(graph):
             assert not await ev.restore_pending_signup(pending)
@@ -605,6 +618,15 @@ class TestRestorePendingSignup:
         pending = ev.PendingSignup("new@example.com", "Ada", "L", "pw", {"email": "x"})
         with _patch_graph(graph):
             assert not await ev.restore_pending_signup(pending)
+
+    def test_a_restored_code_past_its_expiry_is_reported_expired(self, monkeypatch):
+        monkeypatch.setattr(ev, "_now_ms", lambda: 1_000)
+        expired = ev.PendingSignup("a@b.c", "Ada", "L", "pw", {"expires_at": 999})
+        live = ev.PendingSignup("a@b.c", "Ada", "L", "pw", {"expires_at": 1_000})
+
+        assert ev.restored_code_expired(expired)
+        assert not ev.restored_code_expired(live)
+        assert not ev.restored_code_expired(ev.PendingSignup("a@b.c", "Ada", "L", "pw"))
 
     def test_the_snapshot_stays_out_of_logs(self):
         pending = ev.PendingSignup("a@b.c", "Ada", "L", "pw", {"code_hash": "secret"})

@@ -235,6 +235,14 @@ _COUNT_SEND = "p.send_count = CASE WHEN stale THEN 1 ELSE p.send_count + 1 END"
 # Creates the pending signup if it is new, then replaces its details and issues
 # a code -- but only for a node the guard lets through. A node created by this
 # very query has no code and no expiry, so it counts as stale and always passes.
+#
+# Each signup it issues also takes the next ``generation`` from one shared
+# counter, which is what ``_RESTORE_SIGNUP`` orders by. It is drawn inside the
+# write, and FalkorDB applies writes one at a time, so the order is exactly the
+# order signups were issued in: no clock, no request that sampled the time and
+# then waited, and no two signups sharing a value. The counter is a single node
+# holding a number, not a record per address -- nothing about who signed up
+# outlives the pending signup itself.
 _START_SIGNUP = (
     """
         MERGE (p:PendingSignup {email: $email})
@@ -243,7 +251,10 @@ _START_SIGNUP = (
     + _SEND_GUARD
     + """
         WITH p, stale, properties(p) AS previous
-        SET p.code_hash = $code_hash,
+        MERGE (sequence:PendingSignupSequence {name: 'signup'})
+        SET sequence.value = coalesce(sequence.value, 0) + 1
+        SET p.generation = sequence.value,
+            p.code_hash = $code_hash,
             p.ticket_hash = $ticket_hash,
             p.first_name = $first_name,
             p.last_name = $last_name,
@@ -458,18 +469,18 @@ _REDEEM_CODE = """
 # the one that stands.
 # Puts a redeemed signup back unless a newer one holds the address. The record
 # is gone once redeemed, so "is there one" cannot tell a newer signup from an
-# older restored one; ``last_sent_at`` can. Every send moves it forward, and a
-# signup submitted after this one was redeemed was sent after it, so a record
-# with an earlier value can only be an older snapshot put back first -- as when
-# two browsers' verifications fail together and the older one restores first.
-# The newest snapshot wins in either order, and a live newer signup is never
-# touched. A node this query creates has no history, so it always takes the
-# snapshot.
+# older restored one; ``generation`` can (see ``_START_SIGNUP``). A signup
+# issued after this one was redeemed has a higher one, so a record with a lower
+# value can only be an older snapshot put back first -- as when two browsers'
+# verifications fail together and the older one restores first. The newest
+# snapshot wins in either order, and a live newer signup is never touched. A
+# node this query creates has no history, so it always takes the snapshot, and
+# a record from before generations existed ranks below any that has one.
 _RESTORE_SIGNUP = """
         MERGE (p:PendingSignup {email: $email})
-        ON CREATE SET p.last_sent_at = -1
+        ON CREATE SET p.generation = -1
         WITH p
-        WHERE coalesce(p.last_sent_at, -1) < $issued_at
+        WHERE coalesce(p.generation, -1) < $generation
         SET p = $snapshot
         RETURN count(p) AS restored
 """
@@ -563,7 +574,7 @@ async def restore_pending_signup(pending: PendingSignup) -> bool:
             {
                 "email": pending.email,
                 "snapshot": pending.snapshot,
-                "issued_at": pending.snapshot.get("last_sent_at") or 0,
+                "generation": pending.snapshot.get("generation") or 0,
             },
         )
         rows = result.result_set
@@ -571,6 +582,18 @@ async def restore_pending_signup(pending: PendingSignup) -> bool:
     except Exception as e:  # pylint: disable=broad-exception-caught
         logging.warning("Could not restore a redeemed pending signup: %s", e)
         return False
+
+
+def restored_code_expired(pending: PendingSignup) -> bool:
+    """Whether the code a restore just put back has run out in the meantime.
+
+    Redeeming checked it was live, but the account write that failed afterwards
+    can take long enough for it to expire. The record is back either way --
+    with its ticket, so a resend from this browser works -- but the same code
+    will not, and telling the user to retry it would send them round once more.
+    """
+    expires_at = (pending.snapshot or {}).get("expires_at")
+    return expires_at is not None and expires_at < _now_ms()
 
 
 async def discard_pending_signup(email: str) -> None:

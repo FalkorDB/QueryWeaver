@@ -72,12 +72,13 @@ def _signup_data(email="victim@example.com"):
     )
 
 
-def _pending(email="new@example.com"):
+def _pending(email="new@example.com", snapshot=None):
     return PendingSignup(
         email=email,
         first_name="Ada",
         last_name="Lovelace",
         password_hash="00" * 32,
+        snapshot=snapshot,
     )
 
 
@@ -591,6 +592,36 @@ class TestVerifyEmail:
         assert response.status_code == 500
         assert "try again" in response.body.decode()
         mock_restore.assert_awaited_once_with(pending)
+        assert SIGNUP_TICKET_KEY in request.session
+
+    @pytest.mark.parametrize("failure", ["outage", "lost_write"])
+    @pytest.mark.asyncio
+    @patch("api.routes.auth.restore_pending_signup", new_callable=AsyncMock)
+    @patch("api.routes.auth.ensure_user_in_organizations", new_callable=AsyncMock)
+    @patch("api.routes.auth._email_account_exists", new_callable=AsyncMock)
+    @patch("api.routes.auth.consume_pending_signup", new_callable=AsyncMock)
+    @patch("api.routes.auth._is_email_auth_enabled", return_value=True)
+    async def test_a_restored_code_that_expired_meanwhile_is_not_offered_again(
+        self, _enabled, mock_consume, mock_exists, mock_ensure, mock_restore, failure
+    ):
+        # The record is back with its ticket, so a resend from this browser
+        # works -- but the same code will not, so do not ask for a retry of it.
+        expired = _pending(snapshot={"expires_at": 1})
+        mock_consume.return_value = (expired, RESULT_OK)
+        mock_exists.return_value = False
+        if failure == "outage":
+            mock_ensure.side_effect = AuthBackendUnavailableError("down")
+        else:
+            mock_ensure.return_value = (False, None)
+        mock_restore.return_value = True
+
+        request = _mock_request()
+        response = await verify_email(request, _verify_data())
+
+        assert response.status_code == 400
+        body = response.body.decode()
+        assert "Request a new one" in body
+        assert "restart_signup" not in body
         assert SIGNUP_TICKET_KEY in request.session
 
     @pytest.mark.asyncio

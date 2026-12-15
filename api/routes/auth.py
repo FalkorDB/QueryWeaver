@@ -9,6 +9,7 @@ import os
 import re
 
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urljoin
 
 from authlib.integrations.starlette_client import OAuth
@@ -32,12 +33,14 @@ from api.auth.browser_session import (
 )
 from api.auth.email_verification import (
     RESULT_OK,
+    PendingSignup,
     code_ttl_seconds,
     consume_pending_signup,
     discard_pending_signup,
     refresh_pending_signup,
     resend_interval_seconds,
     restore_pending_signup,
+    restored_code_expired,
     revert_verification_send,
     send_verification_code,
     start_pending_signup,
@@ -440,6 +443,33 @@ async def email_signup(request: Request, signup_data: EmailSignupRequest) -> JSO
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
         )
 
+def _code_refused() -> JSONResponse:
+    """The one answer every refused verification code gets."""
+    return JSONResponse(
+        {"success": False,
+         "error": "That code is not valid or has expired. "
+                  "Request a new one and try again."},
+        status_code=status.HTTP_400_BAD_REQUEST
+    )
+
+
+async def _recover_signup(
+    request: Request, pending: PendingSignup
+) -> Optional[JSONResponse]:
+    """Put back a redeemed signup whose account was not created.
+
+    Returns the answer to give when retrying the same code cannot work -- the
+    record could not be put back, or its code expired while the write failed --
+    and ``None`` when it can, leaving the caller to say so.
+    """
+    if not await restore_pending_signup(pending):
+        return _restart_signup(request, pending.email)
+    if restored_code_expired(pending):
+        # Back in place with its ticket, so a resend from this browser works.
+        return _code_refused()
+    return None
+
+
 def _restart_signup(request: Request, email: str) -> JSONResponse:
     """Answer a redeemed code whose signup could be neither finished nor put back.
 
@@ -493,12 +523,7 @@ async def verify_email(request: Request, verify_data: EmailVerifyRequest) -> JSO
     email = verify_data.email.strip().lower() if verify_data.email else ""
     code = verify_data.code.strip() if verify_data.code else ""
 
-    rejected = JSONResponse(
-        {"success": False,
-         "error": "That code is not valid or has expired. "
-                  "Request a new one and try again."},
-        status_code=status.HTTP_400_BAD_REQUEST
-    )
+    rejected = _code_refused()
 
     if not _validate_email(email) or not code:
         return rejected
@@ -541,15 +566,17 @@ async def verify_email(request: Request, verify_data: EmailVerifyRequest) -> JSO
                     is_new_identity and user_info and user_info.get("new_identity")
                 )
         except Exception:
-            if not await restore_pending_signup(pending):
-                return _restart_signup(request, pending.email)
+            recovery = await _recover_signup(request, pending)
+            if recovery is not None:
+                return recovery
             raise
 
         if not account_exists and not created:
             logging.error("Could not create the verified account for %s",
                           _sanitize_for_log(pending.email))
-            if not await restore_pending_signup(pending):
-                return _restart_signup(request, pending.email)
+            recovery = await _recover_signup(request, pending)
+            if recovery is not None:
+                return recovery
             return JSONResponse(
                 {"success": False,
                  "error": "Could not create your account. Please try again."},
