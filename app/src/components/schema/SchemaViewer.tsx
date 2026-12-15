@@ -55,6 +55,17 @@ const NODE_HEADER_HEIGHT = 20;
 const tableNodeHeight = (columnCount: number): number =>
   NODE_HEADER_HEIGHT + columnCount * NODE_LINE_HEIGHT + NODE_PADDING * 2;
 
+/** Shortens `text` with an ellipsis until it fits `maxWidth` in the current font. */
+const fitText = (ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string => {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+
+  let shortened = text;
+  while (shortened.length > 0 && ctx.measureText(`${shortened}…`).width > maxWidth) {
+    shortened = shortened.slice(0, -1);
+  }
+  return `${shortened}…`;
+};
+
 /** Gap in pixels kept between the framed tables and the canvas edges. */
 const FIT_PADDING_PX = 32;
 /** Upper bound on the framing zoom, so a single small table is not blown up. */
@@ -623,8 +634,11 @@ const SchemaViewer = ({ isOpen, onClose, onWidthChange, onResizingChange, sideba
       ctx.font = `bold ${fontSize}px Arial`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
+      // Read the name from our own schema data. `node.displayName` is filled in
+      // only by the canvas' built-in renderer, which `nodeCanvasObject` replaces,
+      // so it stays empty here and every table was drawn without a title.
       ctx.fillText(
-        node.displayName[1],
+        fitText(ctx, String(schemaNode.name ?? ''), NODE_WIDTH - padding * 2),
         node.x || 0,
         (node.y || 0) - nodeHeight / 2 + headerHeight / 2 + padding / 2
       );
