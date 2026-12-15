@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
+import { useAuth } from '@/contexts/AuthContext';
 import { DatabaseService } from '@/services/database';
 import type { Graph } from '@/types/api';
 
@@ -18,6 +19,10 @@ export const DatabaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [graphs, setGraphs] = useState<Graph[]>([]);
   const [selectedGraph, setSelectedGraph] = useState<Graph | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const { user, isLoading: authLoading } = useAuth();
+  const userKey = user?.id ?? null;
+  // Whose databases `graphs` holds: undefined until the first auth check lands.
+  const graphsOwner = useRef<string | null | undefined>(undefined);
 
   const fetchGraphs = async () => {
     try {
@@ -45,6 +50,26 @@ export const DatabaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     fetchGraphs();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []); // Only run on mount - fetchGraphs is stable
+
+  // The list belongs to whoever is signed in. Email login and signup happen in
+  // place, without the page reload an OAuth redirect gives, so a change of user
+  // has to refetch here: otherwise a returning user keeps the empty anonymous
+  // list until they reload, and a logout would leave the last user's databases
+  // on screen. The first resolved user is the one the mount fetch already
+  // loaded for, since both ride the same session cookie.
+  useEffect(() => {
+    if (authLoading) return;
+    if (graphsOwner.current === undefined) {
+      graphsOwner.current = userKey;
+      return;
+    }
+    if (graphsOwner.current === userKey) return;
+
+    graphsOwner.current = userKey;
+    setSelectedGraph(null);
+    fetchGraphs();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authLoading, userKey]);
 
   const selectGraph = (graphId: string) => {
     const graph = graphs.find(g => g.id === graphId);

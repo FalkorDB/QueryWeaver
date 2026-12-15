@@ -4,7 +4,7 @@ import { useToast } from "@/components/ui/use-toast";
 import { useDatabase } from "@/contexts/DatabaseContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { useSettings } from "@/contexts/SettingsContext";
-import { useChat } from "@/contexts/ChatContext";
+import { useChat, type ChatMessageData } from "@/contexts/ChatContext";
 import { useQueryHighlight } from "@/contexts/QueryHighlightContext";
 import LoadingSpinner from "@/components/ui/loading-spinner";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -14,32 +14,6 @@ import SuggestionCards from "../SuggestionCards";
 import { ChatService } from "@/services/chat";
 import type { ConfirmRequest } from "@/types/api";
 import { getVendorPrefix } from "@/utils/vendorConfig";
-
-interface ChatMessageData {
-  id: string;
-  type: 'user' | 'ai' | 'ai-steps' | 'sql-query' | 'query-result' | 'confirmation';
-  content: string;
-  steps?: Array<{
-    icon: 'search' | 'database' | 'code' | 'message';
-    text: string;
-  }>;
-  queryData?: any[]; // For table data
-  analysisInfo?: {
-    confidence?: number;
-    missing?: string;
-    ambiguities?: string;
-    explanation?: string;
-    isValid?: boolean;
-  };
-  confirmationData?: {
-    sqlQuery: string;
-    operationType: string;
-    message: string;
-    chatHistory: string[];
-  };
-  isError?: boolean;
-  timestamp: Date;
-}
 
 export interface ChatInterfaceProps {
   className?: string;
