@@ -566,16 +566,28 @@ class TestRestorePendingSignup:
     """Putting back a redeemed signup whose account was never created."""
 
     @pytest.mark.asyncio
-    async def test_the_record_is_put_back_only_if_none_has_replaced_it(self):
-        graph = _FakeGraph([_result([])])
-        snapshot = {"email": "new@example.com", "code_hash": "h", "attempts": 0}
+    async def test_the_record_is_put_back_unless_a_newer_one_holds_the_address(self):
+        graph = _FakeGraph([_result([[1]])])
+        snapshot = {"email": "new@example.com", "code_hash": "h", "last_sent_at": 42}
         pending = ev.PendingSignup("new@example.com", "Ada", "L", "pw", snapshot)
         with _patch_graph(graph):
             assert await ev.restore_pending_signup(pending)
 
         cypher, params = graph.calls[0]
-        assert "ON CREATE SET p = $snapshot" in cypher
+        assert "SET p = $snapshot" in cypher
+        assert "< $issued_at" in cypher
         assert params["snapshot"] == snapshot
+        assert params["issued_at"] == 42
+
+    @pytest.mark.asyncio
+    async def test_losing_to_a_newer_signup_is_not_a_restore(self):
+        # The code can never work again then, so the route must not say retry.
+        graph = _FakeGraph([_result([[0]])])
+        pending = ev.PendingSignup(
+            "new@example.com", "Ada", "L", "pw", {"email": "x", "last_sent_at": 42}
+        )
+        with _patch_graph(graph):
+            assert not await ev.restore_pending_signup(pending)
 
     @pytest.mark.asyncio
     async def test_nothing_to_restore_without_a_snapshot(self):

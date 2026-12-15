@@ -456,9 +456,22 @@ _REDEEM_CODE = """
 # created, so that the same code works when the user retries. ON CREATE only:
 # if the address has been signed up again in the meantime, the newer signup is
 # the one that stands.
+# Puts a redeemed signup back unless a newer one holds the address. The record
+# is gone once redeemed, so "is there one" cannot tell a newer signup from an
+# older restored one; ``last_sent_at`` can. Every send moves it forward, and a
+# signup submitted after this one was redeemed was sent after it, so a record
+# with an earlier value can only be an older snapshot put back first -- as when
+# two browsers' verifications fail together and the older one restores first.
+# The newest snapshot wins in either order, and a live newer signup is never
+# touched. A node this query creates has no history, so it always takes the
+# snapshot.
 _RESTORE_SIGNUP = """
         MERGE (p:PendingSignup {email: $email})
-        ON CREATE SET p = $snapshot
+        ON CREATE SET p.last_sent_at = -1
+        WITH p
+        WHERE coalesce(p.last_sent_at, -1) < $issued_at
+        SET p = $snapshot
+        RETURN count(p) AS restored
 """
 
 
@@ -539,15 +552,22 @@ async def restore_pending_signup(pending: PendingSignup) -> bool:
     between would otherwise spend the code for nothing: the retry the user is
     told to make finds no record, and neither does a resend. Restoring the
     record exactly as it stood makes the same code work again. Best-effort;
-    returns whether the record was put back.
+    returns whether the record was put back -- False also when a newer signup
+    holds the address, since this code can then never work again either.
     """
     if not pending.snapshot:
         return False
     try:
-        await _graph().query(
-            _RESTORE_SIGNUP, {"email": pending.email, "snapshot": pending.snapshot}
+        result = await _graph().query(
+            _RESTORE_SIGNUP,
+            {
+                "email": pending.email,
+                "snapshot": pending.snapshot,
+                "issued_at": pending.snapshot.get("last_sent_at") or 0,
+            },
         )
-        return True
+        rows = result.result_set
+        return bool(rows and rows[0][0])
     except Exception as e:  # pylint: disable=broad-exception-caught
         logging.warning("Could not restore a redeemed pending signup: %s", e)
         return False

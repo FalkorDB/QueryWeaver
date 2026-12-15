@@ -399,11 +399,37 @@ class TestRedeeming:
             "new@example.com", "Ada", "Lovelace", "hash2"
         )
 
-        await ev.restore_pending_signup(pending)
+        assert not await ev.restore_pending_signup(pending)
 
         stored = await _record(graph)
         assert stored["code_hash"] == ev.hash_code(newer.code)
         assert stored["password_hash"] == "hash2"
+
+    @pytest.mark.parametrize("older_restores_first", [True, False])
+    @pytest.mark.asyncio
+    async def test_the_newer_of_two_failed_redemptions_is_the_one_kept(
+        self, graph, monkeypatch, older_restores_first
+    ):
+        # Browser A redeems, browser B then signs up and redeems too, and both
+        # account writes fail. Whichever restores first, B's signup must be the
+        # one left, or B's retry fails against A's record.
+        ticks = iter(range(1_000_000, 2_000_000, 10))  # distinct, well inside the TTL
+        monkeypatch.setattr(ev, "_now_ms", lambda: next(ticks))
+        a = await ev.start_pending_signup("new@example.com", "Ada", "L", "hash-a")
+        pending_a, _ = await ev.consume_pending_signup("new@example.com", a.code, a.ticket)
+        b = await ev.start_pending_signup("new@example.com", "Bea", "L", "hash-b")
+        pending_b, _ = await ev.consume_pending_signup("new@example.com", b.code, b.ticket)
+
+        order = [pending_a, pending_b] if older_restores_first else [pending_b, pending_a]
+        results = {id(p): await ev.restore_pending_signup(p) for p in order}
+
+        assert results[id(pending_b)]
+        # A is put back only while nothing newer is there to stop it.
+        assert results[id(pending_a)] == older_restores_first
+        stored = await _record(graph)
+        assert stored["password_hash"] == "hash-b"
+        retried, result = await ev.consume_pending_signup("new@example.com", b.code, b.ticket)
+        assert result == ev.RESULT_OK and retried.password_hash == "hash-b"
 
     @pytest.mark.asyncio
     async def test_discarding_removes_the_record(self, graph):
