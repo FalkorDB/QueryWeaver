@@ -261,6 +261,35 @@ class TestEmailSignupPending:
         mock_discard.assert_not_called()
 
     @pytest.mark.asyncio
+    @patch("api.routes.auth.revert_verification_send", new_callable=AsyncMock)
+    @patch("api.routes.auth.discard_pending_signup", new_callable=AsyncMock)
+    @patch("api.routes.auth.send_verification_code", new_callable=AsyncMock)
+    @patch("api.routes.auth.start_pending_signup", new_callable=AsyncMock)
+    @patch("api.routes.auth._email_account_exists", new_callable=AsyncMock)
+    @patch("api.routes.auth._is_email_auth_enabled", return_value=True)
+    async def test_a_failed_send_keeps_a_voided_signups_send_limit(
+        self, _enabled, mock_exists, mock_start, mock_send, mock_discard, mock_revert
+    ):
+        # A signup voided by running out of guesses keeps no code but does keep
+        # its send counters. Deleting it here would reset the send limit.
+        mock_exists.return_value = False
+        mock_start.return_value = CodeIssue(
+            code="123456",
+            first_name="Mallory",
+            ticket="ticket-abc",
+            previous={"email": "new@example.com", "send_count": 2, "attempts": 5},
+        )
+        mock_send.return_value = False
+
+        response = await email_signup(
+            _mock_request(signup_ticket=None), _signup_data("new@example.com")
+        )
+
+        assert response.status_code == 503
+        mock_revert.assert_awaited_once()
+        mock_discard.assert_not_called()
+
+    @pytest.mark.asyncio
     @patch("api.routes.auth.send_verification_code", new_callable=AsyncMock)
     @patch("api.routes.auth.start_pending_signup", new_callable=AsyncMock)
     @patch("api.routes.auth._email_account_exists", new_callable=AsyncMock)
@@ -474,13 +503,14 @@ class TestVerifyEmail:
         assert response.status_code == 500
 
     @pytest.mark.asyncio
+    @patch("api.routes.auth.restore_pending_signup", new_callable=AsyncMock, return_value=True)
     @patch("api.routes.auth.establish_browser_session", return_value=True)
     @patch("api.routes.auth.ensure_user_in_organizations", new_callable=AsyncMock)
     @patch("api.routes.auth._email_account_exists", new_callable=AsyncMock)
     @patch("api.routes.auth.consume_pending_signup", new_callable=AsyncMock)
     @patch("api.routes.auth._is_email_auth_enabled", return_value=True)
     async def test_a_failed_account_write_does_not_log_anyone_in(
-        self, _enabled, mock_consume, mock_exists, mock_ensure, mock_session
+        self, _enabled, mock_consume, mock_exists, mock_ensure, mock_session, _restore
     ):
         # The account and its password are one write, so a failure leaves
         # nothing behind and the address is still free to sign up again.
@@ -509,6 +539,7 @@ class TestVerifyEmail:
         mock_consume.return_value = (pending, RESULT_OK)
         mock_exists.return_value = False
         mock_ensure.side_effect = AuthBackendUnavailableError("down")
+        mock_restore.return_value = True
 
         request = _mock_request()
         response = await verify_email(request, _verify_data())
@@ -529,6 +560,7 @@ class TestVerifyEmail:
         pending = _pending()
         mock_consume.return_value = (pending, RESULT_OK)
         mock_exists.side_effect = AuthBackendUnavailableError("down")
+        mock_restore.return_value = True
 
         request = _mock_request()
         response = await verify_email(request, _verify_data())
@@ -551,6 +583,7 @@ class TestVerifyEmail:
         mock_consume.return_value = (pending, RESULT_OK)
         mock_exists.return_value = False
         mock_ensure.return_value = (False, None)
+        mock_restore.return_value = True
 
         request = _mock_request()
         response = await verify_email(request, _verify_data())
@@ -559,6 +592,50 @@ class TestVerifyEmail:
         assert "try again" in response.body.decode()
         mock_restore.assert_awaited_once_with(pending)
         assert SIGNUP_TICKET_KEY in request.session
+
+    @pytest.mark.asyncio
+    @patch("api.routes.auth.restore_pending_signup", new_callable=AsyncMock)
+    @patch("api.routes.auth.ensure_user_in_organizations", new_callable=AsyncMock)
+    @patch("api.routes.auth._email_account_exists", new_callable=AsyncMock)
+    @patch("api.routes.auth.consume_pending_signup", new_callable=AsyncMock)
+    @patch("api.routes.auth._is_email_auth_enabled", return_value=True)
+    async def test_an_outage_that_also_blocks_the_restore_asks_for_a_new_signup(
+        self, _enabled, mock_consume, mock_exists, mock_ensure, mock_restore
+    ):
+        # The code is spent and could not be put back, so "please retry" would
+        # be a promise nothing can keep. Say so, and let the page start over.
+        mock_consume.return_value = (_pending(), RESULT_OK)
+        mock_exists.return_value = False
+        mock_ensure.side_effect = AuthBackendUnavailableError("down")
+        mock_restore.return_value = False
+
+        request = _mock_request()
+        response = await verify_email(request, _verify_data())
+
+        assert response.status_code == 503
+        body = response.body.decode()
+        assert '"restart_signup":true' in body
+        assert "sign up again" in body
+        assert SIGNUP_TICKET_KEY not in request.session
+
+    @pytest.mark.asyncio
+    @patch("api.routes.auth.restore_pending_signup", new_callable=AsyncMock)
+    @patch("api.routes.auth.ensure_user_in_organizations", new_callable=AsyncMock)
+    @patch("api.routes.auth._email_account_exists", new_callable=AsyncMock)
+    @patch("api.routes.auth.consume_pending_signup", new_callable=AsyncMock)
+    @patch("api.routes.auth._is_email_auth_enabled", return_value=True)
+    async def test_a_lost_write_that_cannot_be_restored_asks_for_a_new_signup(
+        self, _enabled, mock_consume, mock_exists, mock_ensure, mock_restore
+    ):
+        mock_consume.return_value = (_pending(), RESULT_OK)
+        mock_exists.return_value = False
+        mock_ensure.return_value = (False, None)
+        mock_restore.return_value = False
+
+        response = await verify_email(_mock_request(), _verify_data())
+
+        assert response.status_code == 503
+        assert '"restart_signup":true' in response.body.decode()
 
     @pytest.mark.asyncio
     @patch("api.routes.auth.restore_pending_signup", new_callable=AsyncMock)

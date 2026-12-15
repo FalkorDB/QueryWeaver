@@ -396,9 +396,10 @@ async def email_signup(request: Request, signup_data: EmailSignupRequest) -> JSO
 
         if not await send_verification_code(email, first_name, issue.code):
             if issue.displaced:
-                # This address already had a live code before the failed send.
-                # Put it back rather than deleting the record: the user may be
-                # holding that code, and it is the only one that ever arrived.
+                # This address already had a record before the failed send: a
+                # live code the user may be holding, or the send counters of a
+                # voided signup. Put it back rather than deleting it, which
+                # would lose the code or reset the send limit.
                 await revert_verification_send(email, issue)
             else:
                 # Nothing was displaced, so the record is dead weight that would
@@ -438,6 +439,25 @@ async def email_signup(request: Request, signup_data: EmailSignupRequest) -> JSO
             {"success": False, "error": "Registration failed"},
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
         )
+
+def _restart_signup(request: Request, email: str) -> JSONResponse:
+    """Answer a redeemed code whose signup could be neither finished nor put back.
+
+    The pending record is gone and the store would not take it back, so the code
+    is spent for good and "please retry" would be a promise nothing can keep.
+    Say so, and flag it so the page leaves the code screen for the signup form.
+    """
+    forget_signup_ticket(request)
+    logging.error("Could not restore the pending signup for %s after a failure",
+                  _sanitize_for_log(email))
+    return JSONResponse(
+        {"success": False,
+         "restart_signup": True,
+         "error": "We could not finish creating your account. "
+                  "Please sign up again."},
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE
+    )
+
 
 @auth_router.post("/signup/email/verify")
 async def verify_email(request: Request, verify_data: EmailVerifyRequest) -> JSONResponse:
@@ -521,13 +541,15 @@ async def verify_email(request: Request, verify_data: EmailVerifyRequest) -> JSO
                     is_new_identity and user_info and user_info.get("new_identity")
                 )
         except Exception:
-            await restore_pending_signup(pending)
+            if not await restore_pending_signup(pending):
+                return _restart_signup(request, pending.email)
             raise
 
         if not account_exists and not created:
             logging.error("Could not create the verified account for %s",
                           _sanitize_for_log(pending.email))
-            await restore_pending_signup(pending)
+            if not await restore_pending_signup(pending):
+                return _restart_signup(request, pending.email)
             return JSONResponse(
                 {"success": False,
                  "error": "Could not create your account. Please try again."},

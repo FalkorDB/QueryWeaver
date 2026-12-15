@@ -350,6 +350,27 @@ class TestRedeeming:
         assert result == ev.RESULT_OK
 
     @pytest.mark.asyncio
+    async def test_a_failed_send_on_a_revived_signup_keeps_its_counters(
+        self, graph, monkeypatch
+    ):
+        # Reviving a voided signup and then failing to mail it must undo to the
+        # voided record, not delete it: deleting would reset the send budget.
+        monkeypatch.setenv("EMAIL_VERIFICATION_MAX_ATTEMPTS", "1")
+        first = await ev.start_pending_signup("new@example.com", "Ada", "L", "hash")
+        await ev.consume_pending_signup(
+            "new@example.com", _wrong(first.code), first.ticket
+        )
+        voided = await _record(graph)
+
+        revived = await ev.start_pending_signup("new@example.com", "Ada", "L", "hash2")
+        assert revived.displaced
+        await ev.revert_verification_send("new@example.com", revived)
+
+        stored = await _record(graph)
+        assert stored["send_count"] == voided["send_count"]
+        assert "code_hash" not in stored
+
+    @pytest.mark.asyncio
     async def test_a_restored_signup_takes_the_same_code_again(self, graph):
         issue = await ev.start_pending_signup(
             "new@example.com", "Ada", "Lovelace", "hash"

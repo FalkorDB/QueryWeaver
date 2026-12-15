@@ -180,7 +180,7 @@ export class AuthService {
   static async verifyEmail(
     email: string,
     code: string
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<{ success: boolean; error?: string; restartSignup?: boolean }> {
     const response = await fetch(buildApiUrl(API_CONFIG.ENDPOINTS.VERIFY_EMAIL), {
       method: 'POST',
       credentials: 'include',
@@ -193,6 +193,9 @@ export class AuthService {
       return {
         success: false,
         error: data.error || 'Could not confirm your email address. Please try again.',
+        // The code was spent and the signup could not be put back, so only a
+        // fresh signup can get the user an account now.
+        restartSignup: data.restart_signup === true,
       };
     }
     return { success: true };

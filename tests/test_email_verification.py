@@ -190,6 +190,17 @@ class TestStartPendingSignup:
         assert issue.issued
         assert not issue.displaced
 
+    def test_a_voided_signup_counts_as_displaced(self):
+        # No code left, but it has been sent to: deleting it on a failed send
+        # would hand the next submission a fresh send budget at once.
+        voided = ev.CodeIssue(code="123456", previous={"send_count": 2, "attempts": 5})
+
+        assert voided.displaced
+
+    def test_a_record_with_no_code_and_no_sends_is_not_displaced(self):
+        assert not ev.CodeIssue(code="123456", previous={"send_count": 0}).displaced
+        assert not ev.CodeIssue(code="123456", previous={}).displaced
+
     @pytest.mark.asyncio
     async def test_a_refused_send_says_nothing_about_why(self, monkeypatch):
         # The route answers a refusal exactly like a success, so asking the

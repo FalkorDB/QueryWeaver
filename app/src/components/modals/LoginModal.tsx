@@ -146,6 +146,13 @@ const LoginModal = ({ open, onOpenChange, canClose = true }: LoginModalProps) =>
       if (!result.success) {
         setError(result.error ?? "Could not confirm your email address.");
         setCode("");
+        if (result.restartSignup) {
+          // No code can work any more: back to the signup form, with the
+          // address kept so the user only has to fill the rest in again.
+          setForm({ ...emptyForm, email: awaitingEmail });
+          setAwaitingEmail(null);
+          setMode("signup");
+        }
         return;
       }
       // Confirming is what created the account and signed the browser in.

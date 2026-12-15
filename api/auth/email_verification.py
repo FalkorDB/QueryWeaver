@@ -131,8 +131,16 @@ class CodeIssue:
 
     @property
     def displaced(self) -> bool:
-        """Whether a live code was overwritten, and so is there to put back."""
-        return bool(self.previous and self.previous.get("code_hash"))
+        """Whether this send overwrote a record that is worth putting back.
+
+        That is a record holding a code, or one that has already been sent to:
+        a signup voided by running out of guesses keeps no code but does keep
+        its send counters, and deleting it on a failed send would hand the next
+        submission a fresh send budget at once.
+        """
+        if not self.previous:
+            return False
+        return bool(self.previous.get("code_hash") or self.previous.get("send_count"))
 
 
 def _positive_int_env(name: str, default: int) -> int:
@@ -377,10 +385,11 @@ async def revert_verification_send(email: str, issue: CodeIssue) -> None:
     """Give back a send whose mail never left. Best-effort; never fatal.
 
     Puts the record back exactly as it stood, so a transport failure costs the
-    user neither their send budget nor the code they may already be holding.
-    Only for a send that displaced a live code -- there is nothing to restore
-    a record to if this call is what created it, and ``discard_pending_signup``
-    is the right way to undo that.
+    user neither their send budget nor the code they may already be holding --
+    and a voided signup keeps the send counters it was kept for. Only for a send
+    that displaced a record (see ``CodeIssue.displaced``) -- there is nothing to
+    restore a record to if this call is what created it, and
+    ``discard_pending_signup`` is the right way to undo that.
     """
     if not issue.issued or not issue.displaced:
         return
