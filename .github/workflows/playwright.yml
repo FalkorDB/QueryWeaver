@@ -261,7 +261,30 @@ jobs:
       env:
         CI: true
         PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-ai
-    
+
+    # The server runs in the background and writes to /tmp/uvicorn.log, which
+    # nothing prints once it has started. When tests fail -- above all when the
+    # server went away mid-run, which shows up as every later request being
+    # refused -- that file is the only record of why, so print it, along with
+    # whether the process survived and any OOM kill the kernel logged. A server
+    # that never started has already printed its log in the step above. This
+    # goes to the job log rather than an artifact: the log masks secrets, an
+    # uploaded file would not.
+    - name: Show server log
+      if: failure() && steps.start-server.outcome == 'success'
+      env:
+        SERVER_PID: ${{ steps.start-server.outputs.pid }}
+      run: |
+        if kill -0 "$SERVER_PID" 2>/dev/null; then
+          echo "The server process is still running."
+        else
+          echo "::warning::The server process exited before the tests finished."
+        fi
+        echo "=== Last 500 lines of /tmp/uvicorn.log ==="
+        tail -n 500 /tmp/uvicorn.log || echo "No server log found."
+        echo "=== Kernel out-of-memory messages ==="
+        sudo dmesg 2>/dev/null | grep -iE "out of memory|killed process" || echo "None."
+
     # Upload test results on failure
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       if: failure()
