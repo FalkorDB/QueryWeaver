@@ -41,11 +41,12 @@ def _executor() -> ThreadPoolExecutor:
 async def run_introspection(func, /, *args, **kwargs):
     """Run *func* on the bounded introspection pool.
 
-    Cancellation reaches the caller while the worker keeps running: the future
-    is shielded, so an abandoned introspection continues to occupy its worker
-    until the driver returns. That is the point — releasing the slot early
-    would let the cap be exceeded by exactly the disconnect-driven load it
-    exists to bound.
+    Cancelling the caller -- a client that disconnected -- cancels the pool's
+    future. Work that is still queued is then dropped before it opens a database
+    connection nobody is waiting for; work that has started cannot be stopped
+    and keeps its worker until the driver returns. That is what holds the cap:
+    the pool bounds threads, so a cancelled introspection that is still running
+    never frees its slot early, and no shield is needed to keep it.
     """
     pool = _executor()
     queued = getattr(pool, "_work_queue", None)
@@ -56,5 +57,4 @@ async def run_introspection(func, /, *args, **kwargs):
         )
 
     loop = asyncio.get_running_loop()
-    future = loop.run_in_executor(pool, functools.partial(func, *args, **kwargs))
-    return await asyncio.shield(future)
+    return await loop.run_in_executor(pool, functools.partial(func, *args, **kwargs))

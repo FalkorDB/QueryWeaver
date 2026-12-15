@@ -326,6 +326,39 @@ async def test_cancelled_introspection_keeps_its_slot(monkeypatch):
 
 
 @pytest.mark.unit
+async def test_a_cancelled_queued_introspection_never_runs(monkeypatch):
+    """Work a disconnected client left in the queue must not run later.
+
+    Shielding the pool's future kept it alive past cancellation, so queued
+    introspections still opened database connections once a worker freed up,
+    for clients that were long gone, delaying the live requests behind them.
+    """
+    import api.loaders.introspection as introspection
+
+    monkeypatch.setattr(introspection, "_EXECUTOR", None)
+    monkeypatch.setattr(Config, "DB_SCHEMA_CONCURRENCY", 1, raising=False)
+
+    ran = []
+
+    def occupy():
+        time.sleep(STALL * 2)
+
+    def queued_work():
+        ran.append("queued")
+
+    running = asyncio.ensure_future(introspection.run_introspection(occupy))
+    await asyncio.sleep(STALL / 2)
+    waiting = asyncio.ensure_future(introspection.run_introspection(queued_work))
+    await asyncio.sleep(STALL / 4)
+    waiting.cancel()
+    await asyncio.gather(waiting, return_exceptions=True)
+    await running
+    await asyncio.sleep(STALL)
+
+    assert not ran, "a cancelled introspection ran after its client had gone"
+
+
+@pytest.mark.unit
 def test_introspection_pool_survives_a_new_event_loop(monkeypatch):
     """The cap must not be tied to whichever loop first contended on it.
 

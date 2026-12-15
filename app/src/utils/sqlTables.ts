@@ -17,33 +17,99 @@ const RESERVED = new Set([
   'fetch', 'for', 'exists', 'case', 'when', 'then', 'else', 'end',
 ]);
 
+// A quoted name, where a doubled delimiter stands for the character itself:
+// "order""history", `a``b`, [a]]b].
+const QUOTED = '"(?:""|[^"])*"|`(?:``|[^`])*`|\\[(?:\\]\\]|[^\\]])*\\]';
+const BARE = '[A-Za-z_][\\w$]*';
+
 // Optionally-qualified identifier: schema."table", `db`.`table`, [dbo].[table]
 const IDENTIFIER =
-  '(?:[A-Za-z_][\\w$]*|"[^"]*"|`[^`]*`|\\[[^\\]]*\\])' +
-  '(?:\\s*\\.\\s*(?:[A-Za-z_][\\w$]*|"[^"]*"|`[^`]*`|\\[[^\\]]*\\]))*';
+  `(?:${BARE}|${QUOTED})(?:\\s*\\.\\s*(?:${BARE}|${QUOTED}))*`;
 
-const unquote = (identifier: string): string =>
-  identifier.replace(/^["`[]/, '').replace(/["`\]]$/, '');
+/** The name a single part spells: delimiters dropped, doubled ones decoded. */
+const unquote = (part: string): string => {
+  const close = { '"': '"', '`': '`', '[': ']' }[part[0]];
+  if (!close) return part;
+  return part.slice(1, -1).split(close + close).join(close);
+};
 
 // A single (possibly quoted) part of a qualified name. Quoted forms come first
 // so that a dot inside quotes stays part of the same name.
-const NAME_PART = /"[^"]*"|`[^`]*`|\[[^\]]*\]|[A-Za-z_][\w$]*/g;
+const NAME_PART = new RegExp(`${QUOTED}|${BARE}`, 'g');
 
-/** Keep only the table part of a qualified name (`public.users` → `users`). */
-const tableName = (qualified: string): string => {
+/**
+ * Keep only the table part of a qualified name (`public.users` → `users`), and
+ * whether it was quoted: a quoted name is an identifier even when it spells a
+ * keyword, as in `FROM "order"`.
+ */
+const tablePart = (qualified: string): { name: string; quoted: boolean } => {
   const parts = qualified.match(NAME_PART) ?? [];
-  return unquote(parts[parts.length - 1] ?? '');
+  const last = parts[parts.length - 1] ?? '';
+  return { name: unquote(last), quoted: /^["`[]/.test(last) };
+};
+
+// Comments, string literals and quoted identifiers, matched in one left-to-right
+// pass so that whichever starts first wins: `--` inside '...' or "..." is text,
+// not a comment, and a quote inside a comment opens nothing.
+const LEXICAL_SPAN = new RegExp(
+  `'(?:''|[^'])*'|${QUOTED}|--[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/`, 'g');
+
+// Words a bracketed name may follow with no space between, as in FROM[dbo].[t].
+const CLAUSE_WORDS = new Set([...RESERVED, 'update', 'table']);
+
+/**
+ * True when the `[` that ends `before` opens an array rather than a name:
+ * `ARRAY['a', 'b']`, or a subscript such as `tags[1]` or `(expr)[1]`. Its
+ * contents are then SQL like any other -- strings in it are strings, which
+ * matters once one of them holds a `]`.
+ */
+const opensArray = (before: string): boolean => {
+  if (/\barray\s*$/i.test(before)) return true;
+  const adjacent = /(?:[A-Za-z_][\w$]*|[\])"`])$/.exec(before);
+  return !!adjacent && !CLAUSE_WORDS.has(adjacent[0].toLowerCase());
+};
+
+/**
+ * Lexes `sql` once into two copies of the same length, so offsets found in
+ * one hold in the other. Both drop comments and empty string literals. In
+ * `cleaned` quoted identifiers stay intact, to be read as names; in `masked`
+ * they are blanked, so a scan for keywords and parentheses cannot be fooled by
+ * a name such as `"from users"` or `"x)"`.
+ */
+const lex = (sql: string): { cleaned: string; masked: string } => {
+  const span = new RegExp(LEXICAL_SPAN.source, 'g');
+  let cleaned = '';
+  let masked = '';
+  let copied = 0;
+  let match: RegExpExecArray | null;
+  while ((match = span.exec(sql)) !== null) {
+    const text = match[0];
+    if (text.startsWith('[') && opensArray(sql.slice(0, match.index))) {
+      // Not a name: carry on lexing from just inside the bracket.
+      span.lastIndex = match.index + 1;
+      continue;
+    }
+    const between = sql.slice(copied, match.index);
+    cleaned += between;
+    masked += between;
+    if (text.startsWith("'")) {
+      cleaned += "''";
+      masked += "''";
+    } else if (text.startsWith('--') || text.startsWith('/*')) {
+      cleaned += ' ';
+      masked += ' ';
+    } else {
+      cleaned += text;
+      masked += ' '.repeat(text.length);
+    }
+    copied = match.index + text.length;
+  }
+  const rest = sql.slice(copied);
+  return { cleaned: cleaned + rest, masked: masked + rest };
 };
 
 // Functions that use FROM as an argument separator rather than a table clause.
 const FROM_ARG_FUNCTIONS = new Set(['extract', 'substring', 'trim', 'overlay']);
-
-/**
- * Blanks the body of quoted identifiers, keeping offsets intact, so a scan can
- * ignore punctuation inside them (`TRIM(BOTH "x)" FROM name)`).
- */
-const maskQuoted = (sql: string): string =>
-  sql.replace(/"[^"]*"|`[^`]*`|\[[^\]]*\]/g, (span) => ' '.repeat(span.length));
 
 /**
  * True when the `FROM` at `index` belongs to a call such as
@@ -77,16 +143,10 @@ const isFunctionArgumentFrom = (sql: string, index: number): boolean => {
 export const extractTablesFromSQL = (sql: string): string[] => {
   if (!sql || !sql.trim()) return [];
 
-  // Drop comments and string literals so they cannot produce false matches.
-  const cleaned = sql
-    .replace(/--[^\n]*/g, ' ')
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/'(?:''|[^'])*'/g, "''");
-
-  // Offset-preserving copy used for the keyword and parenthesis scans, so a
-  // quoted identifier such as `"from users"` cannot look like a clause. The
-  // extraction below still reads `cleaned` so quoted names stay intact.
-  const masked = maskQuoted(cleaned);
+  // Comments and string literals are gone from both copies, so they cannot
+  // produce false matches. Keywords and parentheses are found in `masked`;
+  // names are read from `cleaned`, where quoted ones are still intact.
+  const { cleaned, masked } = lex(sql);
 
   const tables: string[] = [];
   const seen = new Set<string>();
@@ -96,9 +156,9 @@ export const extractTablesFromSQL = (sql: string): string[] => {
   // callers match the result against the schema, so a name that is not a table
   // simply never matches.
   const add = (qualified: string) => {
-    const name = tableName(qualified);
+    const { name, quoted } = tablePart(qualified);
     const key = name.toLowerCase();
-    if (!name || RESERVED.has(key) || seen.has(key)) return;
+    if (!name || (!quoted && RESERVED.has(key)) || seen.has(key)) return;
     seen.add(key);
     tables.push(name);
   };

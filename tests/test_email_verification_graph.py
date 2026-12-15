@@ -12,6 +12,7 @@ of the unit tests -- what is being checked is that the Cypher is valid and means
 what the module thinks it means.
 """
 
+import asyncio
 import os
 import uuid
 from unittest.mock import patch
@@ -47,6 +48,21 @@ async def _graph(monkeypatch):
         await handle.delete()
     finally:
         await client.connection.aclose()
+
+
+def _wrong(code: str) -> str:
+    """A code guaranteed not to be *code*."""
+    return "000000" if code != "000000" else "111111"
+
+
+def _set_clock(monkeypatch, kind: str) -> None:
+    """Make ``_now_ms`` run forward, stand still, or run backward.
+
+    Steps are tiny next to the code TTL, so no code expires because of them.
+    """
+    start, step = 1_000_000_000, {"forward": 10, "frozen": 0, "backward": -10}[kind]
+    ticks = iter(range(10_000))
+    monkeypatch.setattr(ev, "_now_ms", lambda: start + step * next(ticks))
 
 
 async def _record(graph, email="new@example.com"):
@@ -235,12 +251,85 @@ class TestRedeeming:
         issue = await ev.start_pending_signup(
             "new@example.com", "Ada", "Lovelace", "hash"
         )
-        wrong = "000000" if issue.code != "000000" else "111111"
 
         for _ in range(3):
-            await ev.consume_pending_signup("new@example.com", wrong, issue.ticket)
+            await ev.consume_pending_signup(
+                "new@example.com", _wrong(issue.code), issue.ticket
+            )
+        _, result = await ev.consume_pending_signup(
+            "new@example.com", issue.code, issue.ticket
+        )
 
-        assert await _record(graph) is None
+        assert result == ev.RESULT_INVALID
+        stored = await _record(graph)
+        # Voided, not deleted: nothing left to redeem, the send counters kept.
+        assert stored["attempts"] == 3
+        assert stored["send_count"] == 1
+        for gone in ("code_hash", "ticket_hash", "password_hash", "first_name"):
+            assert gone not in stored
+
+    @pytest.mark.asyncio
+    async def test_a_burst_of_guesses_cannot_outrun_the_budget(self, graph, monkeypatch):
+        # Checked and charged in one write, so concurrent guesses are answered
+        # one at a time. As two queries, every guess in the burst passed the
+        # check before any charge landed.
+        monkeypatch.setenv("EMAIL_VERIFICATION_MAX_ATTEMPTS", "3")
+        issue = await ev.start_pending_signup(
+            "new@example.com", "Ada", "Lovelace", "hash"
+        )
+
+        results = await asyncio.gather(*(
+            ev.consume_pending_signup("new@example.com", _wrong(issue.code), issue.ticket)
+            for _ in range(25)
+        ))
+
+        assert {result for _, result in results} == {ev.RESULT_INVALID}
+        stored = await _record(graph)
+        assert stored["attempts"] == 3
+        assert "code_hash" not in stored
+
+    @pytest.mark.asyncio
+    async def test_running_out_of_guesses_keeps_the_send_interval(self, graph, monkeypatch):
+        # Deleting the record took its send counters with it, so "submit, guess
+        # wrong five times" was a loop that mailed the address without limit.
+        monkeypatch.setenv("EMAIL_VERIFICATION_MAX_ATTEMPTS", "1")
+        monkeypatch.setattr(ev, "resend_interval_seconds", lambda: 600)
+        issue = await ev.start_pending_signup(
+            "new@example.com", "Ada", "Lovelace", "hash"
+        )
+        await ev.consume_pending_signup(
+            "new@example.com", _wrong(issue.code), issue.ticket
+        )
+
+        again = await ev.start_pending_signup(
+            "new@example.com", "Ada", "Lovelace", "hash"
+        )
+        resent = await ev.refresh_pending_signup("new@example.com")
+
+        assert not again.issued
+        assert not resent.issued
+
+    @pytest.mark.asyncio
+    async def test_signing_up_again_revives_a_voided_signup(self, graph, monkeypatch):
+        monkeypatch.setenv("EMAIL_VERIFICATION_MAX_ATTEMPTS", "1")
+        first = await ev.start_pending_signup(
+            "new@example.com", "Ada", "Lovelace", "hash"
+        )
+        await ev.consume_pending_signup(
+            "new@example.com", _wrong(first.code), first.ticket
+        )
+        # A resend has nothing to resend: the ticket it would pair with is gone.
+        assert not (await ev.refresh_pending_signup("new@example.com")).issued
+
+        second = await ev.start_pending_signup(
+            "new@example.com", "Ada", "Lovelace", "hash2"
+        )
+        pending, result = await ev.consume_pending_signup(
+            "new@example.com", second.code, second.ticket
+        )
+
+        assert result == ev.RESULT_OK
+        assert pending.password_hash == "hash2"
 
     @pytest.mark.asyncio
     async def test_a_late_code_leaves_the_record_for_a_resend(self, graph):
@@ -269,6 +358,94 @@ class TestRedeeming:
             "new@example.com", resent.code, issue.ticket
         )
         assert result == ev.RESULT_OK
+
+    @pytest.mark.asyncio
+    async def test_a_failed_send_on_a_revived_signup_keeps_its_counters(
+        self, graph, monkeypatch
+    ):
+        # Reviving a voided signup and then failing to mail it must undo to the
+        # voided record, not delete it: deleting would reset the send budget.
+        monkeypatch.setenv("EMAIL_VERIFICATION_MAX_ATTEMPTS", "1")
+        first = await ev.start_pending_signup("new@example.com", "Ada", "L", "hash")
+        await ev.consume_pending_signup(
+            "new@example.com", _wrong(first.code), first.ticket
+        )
+        voided = await _record(graph)
+
+        revived = await ev.start_pending_signup("new@example.com", "Ada", "L", "hash2")
+        assert revived.displaced
+        await ev.revert_verification_send("new@example.com", revived)
+
+        stored = await _record(graph)
+        assert stored["send_count"] == voided["send_count"]
+        assert "code_hash" not in stored
+
+    @pytest.mark.asyncio
+    async def test_a_restored_signup_takes_the_same_code_again(self, graph):
+        issue = await ev.start_pending_signup(
+            "new@example.com", "Ada", "Lovelace", "hash"
+        )
+        pending, _ = await ev.consume_pending_signup(
+            "new@example.com", issue.code, issue.ticket
+        )
+        before = pending.snapshot
+
+        assert await ev.restore_pending_signup(pending)
+        assert await _record(graph) == before
+        _, result = await ev.consume_pending_signup(
+            "new@example.com", issue.code, issue.ticket
+        )
+        assert result == ev.RESULT_OK
+
+    @pytest.mark.parametrize("clock", ["forward", "frozen", "backward"])
+    @pytest.mark.asyncio
+    async def test_a_restore_never_overwrites_a_newer_signup(self, graph, monkeypatch, clock):
+        # The newer signup may carry an earlier or equal timestamp -- a request
+        # that read the time and then waited, or two in one millisecond. The
+        # order a restore goes by must not depend on the clock at all.
+        _set_clock(monkeypatch, clock)
+        issue = await ev.start_pending_signup(
+            "new@example.com", "Ada", "Lovelace", "hash"
+        )
+        pending, _ = await ev.consume_pending_signup(
+            "new@example.com", issue.code, issue.ticket
+        )
+        newer = await ev.start_pending_signup(
+            "new@example.com", "Ada", "Lovelace", "hash2"
+        )
+
+        assert not await ev.restore_pending_signup(pending)
+
+        stored = await _record(graph)
+        assert stored["code_hash"] == ev.hash_code(newer.code)
+        assert stored["password_hash"] == "hash2"
+
+    @pytest.mark.parametrize("clock", ["forward", "frozen", "backward"])
+    @pytest.mark.parametrize("older_restores_first", [True, False])
+    @pytest.mark.asyncio
+    async def test_the_newer_of_two_failed_redemptions_is_the_one_kept(
+        self, graph, monkeypatch, older_restores_first, clock
+    ):
+        # Browser A redeems, browser B then signs up and redeems too, and both
+        # account writes fail. Whichever restores first, and whatever the clock
+        # said when each was issued, B's signup must be the one left, or B's
+        # retry fails against A's record.
+        _set_clock(monkeypatch, clock)
+        a = await ev.start_pending_signup("new@example.com", "Ada", "L", "hash-a")
+        pending_a, _ = await ev.consume_pending_signup("new@example.com", a.code, a.ticket)
+        b = await ev.start_pending_signup("new@example.com", "Bea", "L", "hash-b")
+        pending_b, _ = await ev.consume_pending_signup("new@example.com", b.code, b.ticket)
+
+        order = [pending_a, pending_b] if older_restores_first else [pending_b, pending_a]
+        results = {id(p): await ev.restore_pending_signup(p) for p in order}
+
+        assert results[id(pending_b)]
+        # A is put back only while nothing newer is there to stop it.
+        assert results[id(pending_a)] == older_restores_first
+        stored = await _record(graph)
+        assert stored["password_hash"] == "hash-b"
+        retried, result = await ev.consume_pending_signup("new@example.com", b.code, b.ticket)
+        assert result == ev.RESULT_OK and retried.password_hash == "hash-b"
 
     @pytest.mark.asyncio
     async def test_discarding_removes_the_record(self, graph):

@@ -31,9 +31,11 @@ signing up again, rather than an account under someone else's password.
 
 The code is short, so its secrecy cannot rest on entropy -- a million
 possibilities is nothing to a script. What bounds it is the attempt limit: a
-handful of wrong guesses destroys the pending signup outright, and the code
-expires in minutes. Only the SHA-256 is stored, which keeps a casual reader of
-the graph from lifting a live code, but the attempt limit is the actual defence.
+handful of wrong guesses voids the pending signup, and the code expires in
+minutes. Each guess is checked and counted in the same write, so a burst of
+concurrent guesses cannot get more than the limit between them. Only the
+SHA-256 is stored, which keeps a casual reader of the graph from lifting a live
+code, but the attempt limit is the actual defence.
 
 Codes are single-use (consuming one deletes the node) and expiring, and sends
 are rate-limited per address so the endpoint cannot be used to mail-bomb a third
@@ -46,7 +48,7 @@ import logging
 import os
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 from api.config import ORGANIZATIONS_GRAPH
@@ -61,7 +63,7 @@ CODE_DIGITS = 6
 # left in an inbox is not still live tomorrow.
 DEFAULT_TTL_MINUTES = 15
 
-# Wrong guesses allowed before the pending signup is destroyed. With six digits
+# Wrong guesses allowed before the pending signup is voided. With six digits
 # this is the whole defence against grinding the code, so it is deliberately
 # small: five wrong guesses out of a million is not a meaningful head start.
 DEFAULT_MAX_ATTEMPTS = 5
@@ -88,6 +90,9 @@ class PendingSignup:
     first_name: str
     last_name: str
     password_hash: str
+    # The record as it stood before it was redeemed, for putting it back if the
+    # account then cannot be created. Kept out of repr: it holds the hashes.
+    snapshot: Optional[dict] = field(default=None, compare=False, repr=False)
 
     @property
     def full_name(self) -> str:
@@ -126,8 +131,16 @@ class CodeIssue:
 
     @property
     def displaced(self) -> bool:
-        """Whether a live code was overwritten, and so is there to put back."""
-        return bool(self.previous and self.previous.get("code_hash"))
+        """Whether this send overwrote a record that is worth putting back.
+
+        That is a record holding a code, or one that has already been sent to:
+        a signup voided by running out of guesses keeps no code but does keep
+        its send counters, and deleting it on a failed send would hand the next
+        submission a fresh send budget at once.
+        """
+        if not self.previous:
+            return False
+        return bool(self.previous.get("code_hash") or self.previous.get("send_count"))
 
 
 def _positive_int_env(name: str, default: int) -> int:
@@ -222,6 +235,14 @@ _COUNT_SEND = "p.send_count = CASE WHEN stale THEN 1 ELSE p.send_count + 1 END"
 # Creates the pending signup if it is new, then replaces its details and issues
 # a code -- but only for a node the guard lets through. A node created by this
 # very query has no code and no expiry, so it counts as stale and always passes.
+#
+# Each signup it issues also takes the next ``generation`` from one shared
+# counter, which is what ``_RESTORE_SIGNUP`` orders by. It is drawn inside the
+# write, and FalkorDB applies writes one at a time, so the order is exactly the
+# order signups were issued in: no clock, no request that sampled the time and
+# then waited, and no two signups sharing a value. The counter is a single node
+# holding a number, not a record per address -- nothing about who signed up
+# outlives the pending signup itself.
 _START_SIGNUP = (
     """
         MERGE (p:PendingSignup {email: $email})
@@ -230,7 +251,10 @@ _START_SIGNUP = (
     + _SEND_GUARD
     + """
         WITH p, stale, properties(p) AS previous
-        SET p.code_hash = $code_hash,
+        MERGE (sequence:PendingSignupSequence {name: 'signup'})
+        SET sequence.value = coalesce(sequence.value, 0) + 1
+        SET p.generation = sequence.value,
+            p.code_hash = $code_hash,
             p.ticket_hash = $ticket_hash,
             p.first_name = $first_name,
             p.last_name = $last_name,
@@ -249,9 +273,14 @@ _START_SIGNUP = (
 # signup for an address nobody submitted. The ticket is deliberately left alone
 # -- a resend is another copy of the same signup, not a new one, and rotating it
 # would lock out the browser that is waiting for the code.
+#
+# A record whose guesses ran out has no ticket left (see ``_REDEEM_CODE``) and
+# is not refreshed: it is only kept for its send counters, and a code mailed for
+# it could never be redeemed. Signing up again is what revives it.
 _REFRESH_SIGNUP = (
     """
         MATCH (p:PendingSignup {email: $email})
+        WHERE p.ticket_hash IS NOT NULL
 """
     + _SEND_GUARD
     + """
@@ -367,10 +396,11 @@ async def revert_verification_send(email: str, issue: CodeIssue) -> None:
     """Give back a send whose mail never left. Best-effort; never fatal.
 
     Puts the record back exactly as it stood, so a transport failure costs the
-    user neither their send budget nor the code they may already be holding.
-    Only for a send that displaced a live code -- there is nothing to restore
-    a record to if this call is what created it, and ``discard_pending_signup``
-    is the right way to undo that.
+    user neither their send budget nor the code they may already be holding --
+    and a voided signup keeps the send counters it was kept for. Only for a send
+    that displaced a record (see ``CodeIssue.displaced``) -- there is nothing to
+    restore a record to if this call is what created it, and
+    ``discard_pending_signup`` is the right way to undo that.
     """
     if not issue.issued or not issue.displaced:
         return
@@ -388,38 +418,71 @@ async def revert_verification_send(email: str, issue: CodeIssue) -> None:
         logging.warning("Could not revert a failed verification send: %s", e)
 
 
-# Redeems a code. The attempt guard rides inside the write for the same reason
-# the send guard does: checking first would let concurrent guesses all pass a
-# check that only one increment ever answered for.
+# Redeems a code, or charges the guess. Checking and charging are one write on
+# purpose: writes to a graph are serialised, so a burst of concurrent guesses is
+# answered one at a time, each against the count the one before it left. As two
+# queries -- check, then charge -- every guess in the burst could pass the check
+# before any charge landed, and the attempt limit would bound nothing.
 #
 # The delete is conditional because an expired record is still worth something:
 # the send guard lets a resend revive it, and deleting it here would strand a
 # user who typed the right code a minute late -- their resend would quietly do
 # nothing, because refreshing only ever MATCHes. A NULL ``expires_at`` fails the
-# comparison and so is treated as not live, which is the safe way round.
-_CONSUME_CODE = """
+# comparison and so is treated as not live, which is the safe way round. A right
+# code that came too late is not charged either: running the budget out on it
+# would void the very record the resend needs.
+#
+# Running out of guesses voids the signup without deleting the node. The code,
+# ticket and submitted details go, so nothing about it can be redeemed or
+# resent; the send counters and expiry stay. Deleting the node took those with
+# it, and the next submission then started a fresh send budget at once, so
+# "submit, guess wrong five times" became a loop that mailed an address as fast
+# as it could run.
+_REDEEM_CODE = """
         MATCH (p:PendingSignup {email: $email})
-        WHERE p.code_hash = $code_hash
-          AND p.ticket_hash = $ticket_hash
-          AND p.attempts < $max_attempts
+        WHERE p.attempts < $max_attempts
         WITH p,
+             coalesce(p.code_hash = $code_hash AND p.ticket_hash = $ticket_hash,
+                      false) AS matched,
              p.expires_at >= $now AS live,
              p.first_name AS first_name,
              p.last_name AS last_name,
-             p.password_hash AS password_hash
-        FOREACH (_ IN CASE WHEN live THEN [1] ELSE [] END | DELETE p)
-        RETURN live, first_name, last_name, password_hash
+             p.password_hash AS password_hash,
+             properties(p) AS snapshot
+        SET p.attempts = CASE WHEN matched THEN p.attempts ELSE p.attempts + 1 END
+        WITH p, matched, live, first_name, last_name, password_hash, snapshot,
+             NOT matched AND p.attempts >= $max_attempts AS exhausted
+        FOREACH (_ IN CASE WHEN exhausted THEN [1] ELSE [] END |
+            SET p.code_hash = NULL,
+                p.ticket_hash = NULL,
+                p.password_hash = NULL,
+                p.first_name = NULL,
+                p.last_name = NULL)
+        FOREACH (_ IN CASE WHEN matched AND live THEN [1] ELSE [] END | DELETE p)
+        RETURN matched, live, first_name, last_name, password_hash, exhausted,
+               CASE WHEN matched AND live THEN snapshot ELSE NULL END AS snapshot
 """
 
-# Charges a wrong guess, and destroys the signup once the budget is gone. A
-# six-digit code only stays secret while the number of guesses stays small.
-_CHARGE_ATTEMPT = """
-        MATCH (p:PendingSignup {email: $email})
-        SET p.attempts = p.attempts + 1
-        WITH p, p.attempts AS attempts
-        WHERE attempts >= $max_attempts
-        DELETE p
-        RETURN attempts
+# Puts back a signup whose code was redeemed but whose account was never
+# created, so that the same code works when the user retries. ON CREATE only:
+# if the address has been signed up again in the meantime, the newer signup is
+# the one that stands.
+# Puts a redeemed signup back unless a newer one holds the address. The record
+# is gone once redeemed, so "is there one" cannot tell a newer signup from an
+# older restored one; ``generation`` can (see ``_START_SIGNUP``). A signup
+# issued after this one was redeemed has a higher one, so a record with a lower
+# value can only be an older snapshot put back first -- as when two browsers'
+# verifications fail together and the older one restores first. The newest
+# snapshot wins in either order, and a live newer signup is never touched. A
+# node this query creates has no history, so it always takes the snapshot, and
+# a record from before generations existed ranks below any that has one.
+_RESTORE_SIGNUP = """
+        MERGE (p:PendingSignup {email: $email})
+        ON CREATE SET p.generation = -1
+        WITH p
+        WHERE coalesce(p.generation, -1) < $generation
+        SET p = $snapshot
+        RETURN count(p) AS restored
 """
 
 
@@ -438,9 +501,9 @@ async def consume_pending_signup(
     pending signup under a password of their own and let the address's owner
     confirm it into an account the submitter can log into.
 
-    A wrong guess is charged against the record's attempt budget, and running
-    that budget out deletes the pending signup. That, rather than the length of
-    the code, is what makes six digits enough.
+    A wrong guess is charged against the record's attempt budget in the same
+    query that checks it, and running that budget out voids the pending signup.
+    That, rather than the length of the code, is what makes six digits enough.
 
     Lookup is by code *hash*, an exact match on a stored value, so there is no
     secret-dependent comparison here for timing to leak.
@@ -449,7 +512,7 @@ async def consume_pending_signup(
         return None, RESULT_INVALID
 
     result = await _graph().query(
-        _CONSUME_CODE,
+        _REDEEM_CODE,
         {
             "email": email,
             "code_hash": hash_code(code),
@@ -459,10 +522,16 @@ async def consume_pending_signup(
         },
     )
     if not result.result_set:
-        await _charge_failed_attempt(email)
+        # No pending signup, or one whose guesses are already spent.
         return None, RESULT_INVALID
 
-    live, first_name, last_name, password_hash = result.result_set[0]
+    matched, live, first_name, last_name, password_hash, exhausted, snapshot = (
+        result.result_set[0]
+    )
+    if not matched:
+        if exhausted:
+            logging.warning("Pending signup voided after too many wrong codes")
+        return None, RESULT_INVALID
 
     # The record survives an expired code, so the user can ask for a fresh one
     # from the screen they are already on. No attempt is charged either: the
@@ -481,21 +550,50 @@ async def consume_pending_signup(
             first_name=first_name or "",
             last_name=last_name or "",
             password_hash=password_hash,
+            snapshot=dict(snapshot) if snapshot else None,
         ),
         RESULT_OK,
     )
 
 
-async def _charge_failed_attempt(email: str) -> None:
-    """Bill a wrong guess. Best-effort; a failure must not become a free retry."""
+async def restore_pending_signup(pending: PendingSignup) -> bool:
+    """Put back a redeemed signup whose account was never created.
+
+    Redeeming deletes the record before the account is written, so a failure in
+    between would otherwise spend the code for nothing: the retry the user is
+    told to make finds no record, and neither does a resend. Restoring the
+    record exactly as it stood makes the same code work again. Best-effort;
+    returns whether the record was put back -- False also when a newer signup
+    holds the address, since this code can then never work again either.
+    """
+    if not pending.snapshot:
+        return False
     try:
         result = await _graph().query(
-            _CHARGE_ATTEMPT, {"email": email, "max_attempts": max_attempts()}
+            _RESTORE_SIGNUP,
+            {
+                "email": pending.email,
+                "snapshot": pending.snapshot,
+                "generation": pending.snapshot.get("generation") or 0,
+            },
         )
-        if result.result_set:
-            logging.warning("Pending signup discarded after too many wrong codes")
+        rows = result.result_set
+        return bool(rows and rows[0][0])
     except Exception as e:  # pylint: disable=broad-exception-caught
-        logging.warning("Could not record a failed verification attempt: %s", e)
+        logging.warning("Could not restore a redeemed pending signup: %s", e)
+        return False
+
+
+def restored_code_expired(pending: PendingSignup) -> bool:
+    """Whether the code a restore just put back has run out in the meantime.
+
+    Redeeming checked it was live, but the account write that failed afterwards
+    can take long enough for it to expire. The record is back either way --
+    with its ticket, so a resend from this browser works -- but the same code
+    will not, and telling the user to retry it would send them round once more.
+    """
+    expires_at = (pending.snapshot or {}).get("expires_at")
+    return expires_at is not None and expires_at < _now_ms()
 
 
 async def discard_pending_signup(email: str) -> None:
