@@ -29,11 +29,30 @@ const unquote = (identifier: string): string =>
 // so that a dot inside quotes stays part of the same name.
 const NAME_PART = /"[^"]*"|`[^`]*`|\[[^\]]*\]|[A-Za-z_][\w$]*/g;
 
-/** Keep only the table part of a qualified name (`public.users` → `users`). */
-const tableName = (qualified: string): string => {
+/**
+ * Keep only the table part of a qualified name (`public.users` → `users`), and
+ * whether it was quoted: a quoted name is an identifier even when it spells a
+ * keyword, as in `FROM "order"`.
+ */
+const tablePart = (qualified: string): { name: string; quoted: boolean } => {
   const parts = qualified.match(NAME_PART) ?? [];
-  return unquote(parts[parts.length - 1] ?? '');
+  const last = parts[parts.length - 1] ?? '';
+  return { name: unquote(last), quoted: /^["`[]/.test(last) };
 };
+
+// Comments, string literals and quoted identifiers, matched in one left-to-right
+// pass so that whichever starts first wins: `--` inside '...' or "..." is text,
+// not a comment, and a quote inside a comment opens nothing.
+const LEXICAL_SPAN =
+  /'(?:''|[^'])*'|"[^"]*"|`[^`]*`|\[[^\]]*\]|--[^\n]*|\/\*[\s\S]*?\*\//g;
+
+/** Drops comments and empties string literals; quoted identifiers stay intact. */
+const stripCommentsAndStrings = (sql: string): string =>
+  sql.replace(LEXICAL_SPAN, (span) => {
+    if (span.startsWith("'")) return "''";
+    if (span.startsWith('--') || span.startsWith('/*')) return ' ';
+    return span;
+  });
 
 // Functions that use FROM as an argument separator rather than a table clause.
 const FROM_ARG_FUNCTIONS = new Set(['extract', 'substring', 'trim', 'overlay']);
@@ -78,10 +97,7 @@ export const extractTablesFromSQL = (sql: string): string[] => {
   if (!sql || !sql.trim()) return [];
 
   // Drop comments and string literals so they cannot produce false matches.
-  const cleaned = sql
-    .replace(/--[^\n]*/g, ' ')
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/'(?:''|[^'])*'/g, "''");
+  const cleaned = stripCommentsAndStrings(sql);
 
   // Offset-preserving copy used for the keyword and parenthesis scans, so a
   // quoted identifier such as `"from users"` cannot look like a clause. The
@@ -96,9 +112,9 @@ export const extractTablesFromSQL = (sql: string): string[] => {
   // callers match the result against the schema, so a name that is not a table
   // simply never matches.
   const add = (qualified: string) => {
-    const name = tableName(qualified);
+    const { name, quoted } = tablePart(qualified);
     const key = name.toLowerCase();
-    if (!name || RESERVED.has(key) || seen.has(key)) return;
+    if (!name || (!quoted && RESERVED.has(key)) || seen.has(key)) return;
     seen.add(key);
     tables.push(name);
   };
