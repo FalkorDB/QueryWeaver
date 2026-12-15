@@ -23,11 +23,18 @@ export const DatabaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const userKey = user?.id ?? null;
   // Whose databases `graphs` holds: undefined until the first auth check lands.
   const graphsOwner = useRef<string | null | undefined>(undefined);
+  // Bumped by every fetch. Only the newest may write its answer: a slower,
+  // older request -- say the previous user's, still in flight at logout --
+  // would otherwise land last and put their databases back on screen.
+  const latestFetch = useRef(0);
 
   const fetchGraphs = async () => {
+    const fetchId = ++latestFetch.current;
+    const isCurrent = () => fetchId === latestFetch.current;
     try {
       setIsLoading(true);
       const fetchedGraphs = await DatabaseService.getGraphs();
+      if (!isCurrent()) return;
       setGraphs(fetchedGraphs);
 
       // Auto-select first graph if none selected (using functional update to avoid stale closure)
@@ -38,11 +45,12 @@ export const DatabaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return current;
       });
     } catch (error) {
+      if (!isCurrent()) return;
       console.log('Backend not available - running in demo mode without saved databases');
       // Silently fail - this is expected when backend isn't running
       setGraphs([]);
     } finally {
-      setIsLoading(false);
+      if (isCurrent()) setIsLoading(false);
     }
   };
 
@@ -66,6 +74,9 @@ export const DatabaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (graphsOwner.current === userKey) return;
 
     graphsOwner.current = userKey;
+    // Drop the previous user's list at once rather than leave it on screen
+    // until the new one arrives.
+    setGraphs([]);
     setSelectedGraph(null);
     fetchGraphs();
     // eslint-disable-next-line react-hooks/exhaustive-deps
