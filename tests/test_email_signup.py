@@ -620,7 +620,8 @@ class TestVerifyEmail:
 
         assert response.status_code == 400
         body = response.body.decode()
-        assert "Request a new one" in body
+        assert "Request a new code" in body
+        assert "sign up again" in body
         assert "restart_signup" not in body
         assert SIGNUP_TICKET_KEY in request.session
 

@@ -277,6 +277,27 @@ def get_explicit_api_token(request: Request) -> Optional[str]:
     return None
 
 
+def explicit_credential_supplied(request: Request) -> bool:
+    """Whether the caller passed an API token deliberately, empty or not.
+
+    An empty one -- ``Authorization: Bearer`` with nothing after it, or a bare
+    ``?api_token=`` -- is typically a client whose token variable was never set.
+    It still says the caller meant to act as a token, so ``validate_user`` must
+    refuse it rather than fall back to whoever is logged in to this browser.
+    Other schemes (``Basic`` from an HTTP-auth proxy in front of a staging site)
+    are not API tokens and are ignored, as before.
+    """
+    if "api_token" in request.query_params:
+        return True
+    auth_header = request.headers.get("authorization") or request.headers.get(
+        "Authorization"
+    )
+    if not auth_header:
+        return False
+    scheme = auth_header.split(None, 1)[0] if auth_header.strip() else ""
+    return scheme.lower() == "bearer"
+
+
 def get_cookie_api_token(request: Request) -> Optional[str]:
     """Extract the ambient ``api_token`` cookie, if any."""
     return request.cookies.get("api_token") or None
@@ -289,8 +310,9 @@ async def validate_user(request: Request) -> Tuple[Optional[Dict[str, Any]], boo
     Credentials are tried in order of how explicit they are:
 
     1. A deliberate API token (``Bearer`` header or ``?api_token=``). It is
-       database-backed, and a bad one fails outright rather than silently
-       downgrading to whoever is logged in to this browser.
+       database-backed, and a bad one -- an empty one included -- fails
+       outright rather than silently downgrading to whoever is logged in to
+       this browser.
     2. The browser login session — a signed cookie, so it stays valid while
        FalkorDB is down. This is what keeps the login screen from reappearing
        during an outage; database-backed work still fails at query time.
@@ -307,6 +329,9 @@ async def validate_user(request: Request) -> Tuple[Optional[Dict[str, Any]], boo
     if explicit_token:
         db_info = await _get_user_info(explicit_token)
         return (db_info, True) if db_info else (None, False)
+    if explicit_credential_supplied(request):
+        # Supplied but empty: refused outright, never read as "no credential".
+        return None, False
 
     session_user = read_browser_session(request)
     if session_user:

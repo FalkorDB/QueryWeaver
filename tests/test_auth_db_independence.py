@@ -126,6 +126,41 @@ class TestExplicitTokensNeverFallBack:
         assert (user_info, is_authenticated) == (None, False)
         mock_get_user_info.assert_awaited_once_with("bogus")
 
+    @pytest.mark.parametrize(
+        "request_kwargs",
+        [
+            {"headers": {"authorization": "Bearer"}},
+            {"headers": {"authorization": "Bearer   "}},
+            {"headers": {"Authorization": "bearer "}},
+            {"query_params": {"api_token": ""}},
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_an_empty_explicit_token_does_not_borrow_the_session(self, request_kwargs):
+        # A client whose token variable was never set sends an empty one. It
+        # meant to act as a token, so it must get 401, not the browser's user.
+        request = _logged_in(FakeRequest(**request_kwargs))
+
+        with _patch_user_info() as mock_get_user_info:
+            user_info, is_authenticated = await validate_user(request)
+
+        assert (user_info, is_authenticated) == (None, False)
+        mock_get_user_info.assert_not_called()
+
+    @pytest.mark.parametrize("header", ["Basic dXNlcjpwYXNz", "Digest x=1", ""])
+    @pytest.mark.asyncio
+    async def test_other_authorization_schemes_leave_the_session_alone(self, header):
+        # An HTTP-auth proxy in front of a staging site sends Basic on every
+        # request; that is not an API token and must not log the browser out.
+        request = _logged_in(FakeRequest(headers={"authorization": header}))
+
+        with _patch_user_info() as mock_get_user_info:
+            user_info, is_authenticated = await validate_user(request)
+
+        assert is_authenticated is True
+        assert user_info["email"] == "browser-user@example.com"
+        mock_get_user_info.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_valid_bearer_token_resolves_to_its_own_owner(self):
         request = _logged_in(FakeRequest(headers={"authorization": "Bearer good"}))
