@@ -1,6 +1,7 @@
 """PostgreSQL loader for loading database schemas into FalkorDB graphs."""
 
 import contextlib
+import os
 import re
 import datetime
 import decimal
@@ -661,9 +662,19 @@ class PostgresLoader(BaseLoader):
         Keyword arguments override values in the DSN, so anything the URL
         already specifies is merged rather than replaced: a bare ``options=``
         would silently drop a URL-supplied ``search_path``.
+
+        They override the environment too. libpq falls back to ``PGOPTIONS``
+        when the URL names no options, so an operator can set something like
+        ``-c role=app_reader`` once for every connection -- and the ``options``
+        keyword below would silently drop it. A URL without options therefore
+        starts from ``PGOPTIONS``, exactly as libpq would; a URL with options
+        replaces it, also as libpq would. Either way the timeout clamp applies.
         """
         url_params = parse_qs(urlparse(db_url).query)
-        url_options = url_params.get("options", [""])[0]
+        if "options" in url_params:
+            url_options = url_params["options"][0]
+        else:
+            url_options = os.environ.get("PGOPTIONS", "")
         kwargs: Dict[str, Any] = {}
 
         # The configured value is a maximum, not a default: a URL may tighten
