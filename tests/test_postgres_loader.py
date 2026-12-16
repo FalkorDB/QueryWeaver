@@ -7,9 +7,11 @@ This script provides basic tests for the PostgreSQL loader functionality.
 
 import asyncio
 import os
+import re
 import unittest
 from unittest.mock import Mock, patch
 
+from api.config import Config
 from api.loaders.postgres_loader import PostgresLoader
 
 
@@ -19,6 +21,11 @@ async def _consume_loader(loader_gen):
     async for success, message in loader_gen:
         last_success, last_message = success, message
     return last_success, last_message
+
+
+def _without_timeout(options: str) -> str:
+    """*options* less the statement timeout the connect builder appends."""
+    return re.sub(r"\s*-c statement_timeout=\d+$", "", options)
 
 
 class TestPostgreSQLLoader(unittest.TestCase):
@@ -151,8 +158,17 @@ class TestPostgreSQLLoader(unittest.TestCase):
         self.assertEqual(user_rel["target_column"], "id")
 
 
-class TestParseSchemaFromUrl(unittest.TestCase):
-    """Test cases for parse_schema_from_url helper method"""
+class TestSessionSchemaIntrospection(unittest.TestCase):
+    """Introspection indexes the schemas the session resolves, not parsed ones.
+
+    Query execution lets the server resolve unqualified names through the
+    connection's search path. Introspection used to parse that path out of the
+    options text and ``SET`` it, which disagreed with the server for ``$user``,
+    escaped values and directive forms the parser missed -- and the AI then
+    wrote SQL for one schema's tables that ran against another's.
+    """
+
+    URL = "postgresql://user:pass@localhost:5432/mydb"
 
     def setUp(self):
         # A URL without options falls back to PGOPTIONS, as libpq does; keep a
@@ -162,190 +178,171 @@ class TestParseSchemaFromUrl(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop("PGOPTIONS", None)
 
-    def test_pgoptions_search_path_applies_when_the_url_names_no_options(self):
-        """Index the schema queries will resolve in, not 'public' regardless.
+    @staticmethod
+    def _connection(schemas):
+        """A mock connection whose session resolves *schemas*, in order."""
+        conn = Mock()
+        cursor = Mock()
+        conn.cursor.return_value = cursor
+        cursor.fetchall.return_value = [(schema,) for schema in schemas]
+        return conn, cursor
 
-        Connections start from PGOPTIONS when the URL names no options, so an
-        unqualified table name in a query resolves in its search_path. Indexing
-        'public' instead would describe other tables than the ones queried.
+    def _introspect(self, schemas, tables=None, relationships=None, url=URL):
+        """Run introspection against a session resolving *schemas*.
+
+        *tables* and *relationships* map a schema to what extraction finds in
+        it. Returns the result, the cursor and the extraction calls.
         """
-        os.environ["PGOPTIONS"] = "-c role=app_reader -c search_path=tenant,public"
-        url = "postgresql://user:pass@localhost:5432/mydb"
-        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant')
+        tables = tables or {}
+        relationships = relationships or {}
+        conn, cursor = self._connection(schemas)
+        calls = []
 
-    def test_url_options_replace_pgoptions(self):
-        """URL options win over PGOPTIONS, as they do for the connection."""
-        os.environ["PGOPTIONS"] = "-c search_path=tenant"
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3Dsales"
-        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'sales')
+        def tables_info(cur, schema):
+            self.assertIs(cur, cursor)
+            calls.append(("tables", schema))
+            return dict(tables.get(schema, {}))
 
-    def test_a_percent_in_a_pgoptions_schema_name_is_kept(self):
-        """PGOPTIONS is a raw libpq string, never URL-encoded.
+        def relationships_info(cur, schema):
+            self.assertIs(cur, cursor)
+            calls.append(("relationships", schema))
+            return {k: list(v) for k, v in relationships.get(schema, {}).items()}
 
-        Decoding it would index "tenantA" while the connection uses "tenant%41".
+        with patch("api.loaders.postgres_loader.psycopg2.connect", return_value=conn) as connect, \
+             patch.object(PostgresLoader, "extract_tables_info", side_effect=tables_info), \
+             patch.object(PostgresLoader, "extract_relationships", side_effect=relationships_info):
+            result = PostgresLoader._introspect_schema(url)  # pylint: disable=protected-access
+        return result, cursor, calls, connect
+
+    def test_session_schemas_asks_the_server(self):
+        """The schemas come from the session, in search-path order."""
+        _conn, cursor = self._connection(["tenant", "public"])
+
+        self.assertEqual(PostgresLoader.session_schemas(cursor), ["tenant", "public"])
+
+        query = cursor.execute.call_args.args[0]
+        self.assertIn("current_schemas(false)", query)
+        self.assertIn("ORDER BY path.position", query)
+
+    def test_introspection_never_sets_the_search_path(self):
+        """The session keeps the search path it connected with.
+
+        ``SET search_path`` to a parsed schema is what made introspection and
+        execution disagree: execution never sets it.
         """
-        os.environ["PGOPTIONS"] = '-c search_path="tenant%41"'
-        url = "postgresql://user:pass@localhost:5432/mydb"
-        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant%41')
+        (_result, cursor, calls, _connect) = self._introspect(["tenant"])
 
-    def test_a_percent_in_a_url_schema_name_is_decoded_once(self):
-        """A URL encodes "%" as "%25"; one decode gives the name back.
-
-        Decoding twice turned "tenant%2541" into "tenantA" rather than the
-        "tenant%41" the connection gets from libpq.
-        """
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3Dtenant%2541"
-        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant%41')
-
-    def test_the_long_form_search_path_is_understood(self):
-        """PostgreSQL also takes --search_path=x and --search-path=x.
-
-        Missing it indexed 'public' while the connection resolved names in the
-        schema the long form named.
-        """
-        for pgoptions in ("--search_path=tenant", "--search-path=tenant", "-c search-path=tenant"):
-            with self.subTest(pgoptions=pgoptions):
-                os.environ["PGOPTIONS"] = pgoptions
-                url = "postgresql://user:pass@localhost:5432/mydb"
-                self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant')
-        os.environ.pop("PGOPTIONS")
-        url = "postgresql://user:pass@localhost:5432/mydb?options=--search_path%3Dsales"
-        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'sales')
-
-    def test_the_last_search_path_directive_wins(self):
-        """The server applies the last of repeated directives, so index that."""
-        os.environ["PGOPTIONS"] = "-c search_path=public -c search_path=tenant"
-        url = "postgresql://user:pass@localhost:5432/mydb"
-        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant')
-
-    def test_a_repeated_options_parameter_uses_the_last(self):
-        """libpq keeps the last ``options`` in a URL, and so does the schema."""
-        url = (
-            "postgresql://user:pass@localhost:5432/mydb"
-            "?options=-csearch_path%3Dpublic&options=-csearch_path%3Dsales"
+        statements = [c.args[0] for c in cursor.execute.call_args_list]
+        self.assertFalse(
+            [s for s in statements if "search_path" in str(s).lower() and "set" in str(s).lower()],
+            f"introspection changed the session's search path: {statements}",
         )
-        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'sales')
+        self.assertEqual(calls, [("tables", "tenant"), ("relationships", "tenant")])
 
-    def test_an_empty_options_value_clears_pgoptions(self):
-        """An explicit empty ?options= opts out of PGOPTIONS, as in libpq."""
-        os.environ["PGOPTIONS"] = "-c search_path=tenant"
-        url = "postgresql://user:pass@localhost:5432/mydb?options="
-        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'public')
+    def test_the_schema_comes_from_the_session_not_the_options(self):
+        """Whatever the options say, the session's answer is what is indexed.
 
-    def test_no_options_returns_public(self):
-        """Test that URL without options parameter returns 'public'"""
-        url = "postgresql://user:pass@localhost:5432/mydb"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'public')
+        ``$user`` here resolves to the role's schema, which no parsing of the
+        text can know; the parser skipped it and indexed ``public``.
+        """
+        url = f"{self.URL}?options=-c%20search_path%3D%24user,public"
 
-    def test_empty_options_returns_public(self):
-        """Test that URL with empty options returns 'public'"""
-        url = "postgresql://user:pass@localhost:5432/mydb?"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'public')
+        (_result, _cursor, calls, _connect) = self._introspect(["app_owner", "public"], url=url)
 
-    def test_options_without_search_path_returns_public(self):
-        """Test that options without search_path returns 'public'"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csynchronous_commit%3Dlocal"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'public')
+        self.assertEqual(
+            [schema for kind, schema in calls if kind == "tables"], ["app_owner", "public"]
+        )
 
-    def test_search_path_simple_schema(self):
-        """Test parsing a simple single schema from search_path"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3Dmy_schema"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'my_schema')
+    def test_every_resolved_schema_is_indexed_in_order(self):
+        """A later schema's tables are reachable unqualified, so they are indexed.
 
-    def test_search_path_with_space(self):
-        """Test parsing search_path with space after -c"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-c%20search_path%3Dmy_schema"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'my_schema')
+        Extraction keeps only the tables a name reaches, so the schemas' tables
+        are disjoint and merge without overwriting each other. Relationships
+        with the same constraint name in two schemas are both kept.
+        """
+        rel_app = {"from": "orders", "to": "users", "source_column": "user_id",
+                   "target_column": "id", "note": "Foreign key constraint: fk_user"}
+        rel_public = {"from": "invoices", "to": "accounts", "source_column": "account_id",
+                      "target_column": "id", "note": "Foreign key constraint: fk_user"}
 
-    def test_search_path_multiple_schemas_returns_first(self):
-        """Test that multiple schemas returns the first one"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3Dschema1,schema2,schema3"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'schema1')
+        ((entities, relationships), _cursor, calls, _connect) = self._introspect(
+            ["app", "public"],
+            tables={"app": {"orders": {"from": "app"}, "users": {"from": "app"}},
+                    "public": {"invoices": {"from": "public"}, "accounts": {"from": "public"}}},
+            relationships={"app": {"fk_user": [rel_app]}, "public": {"fk_user": [rel_public]}},
+        )
 
-    def test_search_path_dollar_user_first_returns_second(self):
-        """Test that $user as first schema returns the second schema"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3D%24user,my_schema"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'my_schema')
+        self.assertEqual(
+            calls,
+            [("tables", "app"), ("relationships", "app"),
+             ("tables", "public"), ("relationships", "public")],
+        )
+        self.assertEqual(
+            entities,
+            {"orders": {"from": "app"}, "users": {"from": "app"},
+             "invoices": {"from": "public"}, "accounts": {"from": "public"}},
+        )
+        self.assertEqual(relationships, {"fk_user": [rel_app, rel_public]})
 
-    def test_search_path_dollar_user_space_after_comma(self):
-        """Test that $user, my_schema (space after comma) returns my_schema"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3D%24user,%20my_schema"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'my_schema')
+    def test_nothing_is_indexed_when_no_schema_resolves(self):
+        """No fallback to ``public`` when the search path resolves nothing.
 
-    def test_search_path_dollar_user_only_returns_public(self):
-        """Test that $user alone returns 'public'"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3D%24user"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'public')
+        A typo in the schema name, a schema the role may not use, or an empty
+        search path: no unqualified name reaches a table in ``public`` then,
+        so indexing it would describe tables every generated query fails on.
+        """
+        with self.assertLogs(level="WARNING") as logs:
+            ((entities, relationships), _cursor, calls, _connect) = self._introspect([])
 
-    def test_search_path_quoted_schema(self):
-        """Test parsing quoted schema name"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3D%22my_schema%22"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'my_schema')
+        self.assertEqual((entities, relationships), ({}, {}))
+        self.assertEqual(calls, [])
+        self.assertIn("no tables to index", "\n".join(logs.output))
 
-    def test_search_path_case_insensitive(self):
-        """Test that search_path matching is case insensitive"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-cSEARCH_PATH%3Dmy_schema"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'my_schema')
+    def test_introspection_connects_with_the_execution_options(self):
+        """Both paths hand the server the same search path to resolve.
 
-    def test_invalid_url_returns_public(self):
-        """Test that invalid URL returns 'public'"""
-        url = "not-a-valid-url"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'public')
+        Only the statement timeout differs (introspection has its own, larger
+        budget). With the same options on both connections, the server resolves
+        the same schemas for both -- however the search path is written.
+        """
+        cases = [
+            ("?options=-c%20search_path%3Dsales", None),
+            ("", "-c role=app_reader -c search_path=$user,public"),
+            ("", '-c search_path="my\\ tenant"'),
+            ("?options=-c%20search_path%3D%22my%5C%20tenant%22", "-c search_path=ignored"),
+            ("?options=--search-path%3Dsales%20-c%20search_path%3Dtenant", None),
+        ]
+        for query, pgoptions in cases:
+            with self.subTest(query=query, pgoptions=pgoptions):
+                if pgoptions is None:
+                    os.environ.pop("PGOPTIONS", None)
+                else:
+                    os.environ["PGOPTIONS"] = pgoptions
+                url = self.URL + query
 
-    def test_empty_url_returns_public(self):
-        """Test that empty URL returns 'public'"""
-        url = ""
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'public')
+                (_result, _cursor, _calls, connect) = self._introspect(["public"], url=url)
 
-    def test_multiple_options_with_search_path(self):
-        """Test parsing search_path when multiple options are present"""
-        url = ("postgresql://user:pass@localhost:5432/mydb"
-               "?options=-csynchronous_commit%3Dlocal%20-csearch_path%3Dmy_schema")
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'my_schema')
+                introspection = connect.call_args.kwargs["options"]
+                execution = PostgresLoader._execution_connect_kwargs(url)["options"]  # pylint: disable=protected-access
+                self.assertEqual(_without_timeout(introspection), _without_timeout(execution))
+                self.assertTrue(introspection.endswith(
+                    f"-c statement_timeout={Config.DB_SCHEMA_TIMEOUT * 1000}"
+                ))
 
-    def test_search_path_with_equals_sign(self):
-        """Test parsing search_path with = sign format"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-c%20search_path=custom_schema"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'custom_schema')
+    @patch("api.loaders.postgres_loader.load_to_graph")
+    def test_load_hands_introspection_only_the_url(self, mock_load_to_graph):
+        """Nothing upstream of the session decides the schema any more."""
+        async def noop(*_args, **_kwargs):
+            return None
 
-    def test_search_path_empty_tokens_returns_public(self):
-        """Test that empty schema tokens (e.g. search_path=,) fallback to public"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3D,"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'public')
+        mock_load_to_graph.side_effect = noop
+        url = f"{self.URL}?options=-c%20search_path%3Dtenant"
 
-    def test_search_path_blank_quoted_tokens_returns_public(self):
-        """Test that blank quoted tokens fallback to public"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3D%22%22,%22%22"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'public')
+        with patch.object(PostgresLoader, "_introspect_schema", return_value=({}, {})) as introspect:
+            success, _message = asyncio.run(_consume_loader(PostgresLoader.load("pfx", url)))
 
-    def test_search_path_repeated_dollar_user_returns_public(self):
-        """Test that repeated $user entries with no real schema returns public"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3D%24user,%24user"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'public')
-
-    def test_search_path_repeated_dollar_user_with_schema(self):
-        """Test that repeated $user entries followed by a real schema returns that schema"""
-        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3D%24user,%24user,my_schema"
-        result = PostgresLoader.parse_schema_from_url(url)
-        self.assertEqual(result, 'my_schema')
+        self.assertTrue(success)
+        introspect.assert_called_once_with(url)
 
 
 def run_tests():

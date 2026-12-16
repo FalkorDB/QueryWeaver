@@ -89,7 +89,7 @@ postgresql://[username[:password]@][host[:port]][/database][?options]
 
 ### Custom Schema Configuration
 
-By default, the loader extracts tables from the `public` schema. To use a different schema, add the `search_path` option to your connection URL using PostgreSQL's standard `options` parameter. 
+The loader indexes the tables that the connection's own `search_path` reaches, which are exactly the tables a generated query can name without a schema. By default that is PostgreSQL's `"$user", public`: the `public` schema, plus a schema named after the connecting role if there is one. To use a different schema, add the `search_path` option to your connection URL using PostgreSQL's standard `options` parameter.
 More info [here](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-SEARCH-PATH).
 
 **Format:**
@@ -107,8 +107,10 @@ postgresql://user:pass@host:port/database?options=-csearch_path%3Dschema_name
 
 **Notes:**
 - The `%3D` is the URL-encoded form of `=`
-- If `search_path` is not specified, the loader defaults to `public`
-- The schema must exist and the user must have `USAGE` permission on it
+- If the URL has no `options`, the `PGOPTIONS` environment variable of the QueryWeaver server applies, as it does for `libpq`; then any default set with `ALTER ROLE` or `ALTER DATABASE`; then the server's default
+- QueryWeaver does not read the search path itself: it asks the database which schemas the connection resolves (`SELECT current_schemas(false)`), on a connection opened with the same options queries use. So `$user`, quoted and escaped names, and defaults set on the role or database are all honored
+- Every schema on the path is indexed, in order. A table that a same-named table or view in an earlier schema hides is left out, since a query naming it would reach the other one
+- The schema must exist and the user must have `USAGE` permission on it. Schemas on the path that do not exist, or that the user may not use, are skipped, as PostgreSQL skips them; if none is left, no tables are indexed
 - This follows PostgreSQL's native `search_path` configuration option
 
 **Using the UI:**
@@ -247,7 +249,7 @@ PostgreSQL schema loaded successfully. Found 15 tables.
 ## Limitations
 
 - Currently only supports PostgreSQL databases
-- Extracts schema from one schema at a time (defaults to 'public', configurable via `search_path`)
+- Indexes only the tables reachable without a schema name on the connection's `search_path`; a table hidden by a same-named one earlier in the path, or outside the path, is not indexed
 - Requires read permissions on information_schema and pg_* system tables
 - Large schemas may take time to process due to embedding generation
 
@@ -270,16 +272,14 @@ PostgreSQL schema loaded successfully. Found 15 tables.
 
 ### Verifying Schema Configuration
 
-To verify which schema will be used, you can test the search_path parsing:
+To see which schemas will be indexed, ask the database, connecting with the same URL (and, if it has no `options`, the same `PGOPTIONS`) as QueryWeaver:
 
-{% capture python_2 %}
-from api.loaders.postgres_loader import PostgresLoader
+```bash
+psql "postgresql://user:pass@localhost:5432/mydatabase?options=-csearch_path%3Dmy_schema" \
+  -c 'SELECT current_schemas(false)'
+```
 
-# Test URL parsing
-url = "postgresql://user:pass@localhost:5432/mydatabase?options=-c search_path=my_schema"
-schema = PostgresLoader.parse_schema_from_url(url)
-print(f"Schema to be used: {schema}")  # Output: my_schema
-{% endcapture %}
+The schemas listed, apart from `pg_catalog` and `information_schema`, are the ones indexed, in that order.
 
 ### Debug Mode
 

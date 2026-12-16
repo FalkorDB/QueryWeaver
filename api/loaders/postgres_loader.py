@@ -48,14 +48,33 @@ def _effective_options(db_url: str) -> str:
     than once, the last occurrence is the one libpq keeps, so it is ours too:
     taking the first let ``?options=&options=-c role=reader`` drop the role.
 
-    Connecting and schema loading both read this, so the schema QueryWeaver
-    indexes is the one an unqualified table name resolves to when the query
-    runs -- a ``search_path`` in ``PGOPTIONS`` applies to both or to neither.
+    Query execution and schema introspection both connect with these, so a
+    ``search_path`` in them applies to both or to neither. Neither parses it:
+    introspection asks the session which schemas it resolved (see
+    ``_SESSION_SCHEMAS_SQL``).
     """
     url_params = parse_qs(urlparse(db_url).query, keep_blank_values=True)
     if "options" in url_params:
         return url_params["options"][-1]
     return os.environ.get("PGOPTIONS", "")
+
+
+# The schemas this session resolves unqualified names in, in search-path order,
+# as the server worked them out: ``$user`` already replaced by the role's own
+# schema, escaped and quoted names already unescaped, schemas that do not exist
+# or that the role may not use already dropped, and role- or database-level
+# defaults (``ALTER ROLE ... SET search_path``) already applied -- none of which
+# the options text shows. ``current_schemas(false)`` leaves out the implicit
+# pg_catalog and pg_temp; the filter also drops them when they are listed
+# explicitly, along with information_schema, since their tables are the
+# server's, not the user's. No user schema can start with ``pg_``.
+_SESSION_SCHEMAS_SQL = """
+    SELECT path.nspname::text
+    FROM unnest(current_schemas(false)) WITH ORDINALITY AS path(nspname, position)
+    WHERE left(path.nspname::text, 3) <> 'pg_'
+    AND path.nspname::text <> 'information_schema'
+    ORDER BY path.position;
+"""
 
 
 class PostgreSQLQueryError(Exception):
@@ -139,56 +158,24 @@ class PostgresLoader(BaseLoader):
         return value
 
     @staticmethod
-    def parse_schema_from_url(connection_url: str) -> str:
+    def session_schemas(cursor: Any) -> List[str]:
+        """The schemas *cursor*'s session resolves unqualified names in, in order.
+
+        Asked of the server rather than parsed from the connection's options,
+        which is what query execution relies on too: a query's unqualified
+        table names are resolved by the server, so the schemas indexed have to
+        be the ones it resolves them in. Parsing the options text guessed at
+        that and could disagree -- ``$user``, escaped values, a directive form
+        the parser missed, or a default set on the role or database -- and
+        then the AI wrote SQL for tables in one schema that ran against
+        same-named tables in another.
+
+        Empty when no schema on the search path exists or may be used. No
+        fallback to ``public`` then: a table there could only be indexed, never
+        reached by an unqualified name in a query on this connection.
         """
-        Parse the search_path from the connection's startup options.
-
-        The options parameter follows PostgreSQL's libpq format:
-        postgresql://user:pass@host:port/db?options=-csearch_path%3Dschema_name
-
-        These are the options the connection really starts with -- the URL's,
-        or ``PGOPTIONS`` when the URL names none (see ``_effective_options``) --
-        so the schema indexed here is the one queries later resolve names in.
-
-        Args:
-            connection_url: PostgreSQL connection URL
-
-        Returns:
-            The first schema from search_path, or 'public' if not specified
-        """
-        try:
-            # Already plain text: parse_qs decoded the URL's value once, and
-            # PGOPTIONS was never URL-encoded. Decoding again would read a
-            # schema named "tenant%41" as "tenantA" -- not the schema the
-            # connection uses.
-            options_str = _effective_options(connection_url)
-            if not options_str:
-                return 'public'
-
-            # Parse the search_path directive from the options, in either
-            # form PostgreSQL accepts: -c search_path=x (also -csearch_path=x)
-            # or --search_path=x, with a hyphen allowed in place of the
-            # underscore. Match comma-separated schema tokens (spaces after
-            # commas allowed). When it is set more than once the server
-            # applies the last one, so that is the one to index.
-            matches = re.findall(
-                r'(?:-c\s*|--)search[-_]path\s*=\s*([^\s,]+(?:\s*,\s*[^\s,]+)*)',
-                options_str,
-                re.IGNORECASE,
-            )
-            if matches:
-                search_path = matches[-1]
-                schemas = search_path.split(',')
-                for s in schemas:
-                    s = s.strip().strip('"\'')
-                    if s and s != '$user':
-                        return s
-                return 'public'
-
-            return 'public'
-
-        except Exception:  # pylint: disable=broad-exception-caught
-            return 'public'
+        cursor.execute(_SESSION_SCHEMAS_SQL)
+        return [row[0] for row in cursor.fetchall()]
 
     @staticmethod
     def _statement_timeout_ms(raw: str):
@@ -246,8 +233,16 @@ class PostgresLoader(BaseLoader):
         return max(1, int(milliseconds))
 
     @staticmethod
-    def _introspect_schema(connection_url: str, schema: str):
+    def _introspect_schema(connection_url: str):
         """Connect, introspect and close — all inside one worker thread.
+
+        Indexes every table an unqualified name reaches on this connection:
+        the tables of each schema on the session's search path (see
+        ``session_schemas``), less any that an earlier schema shadows. Those
+        are exactly the tables a generated query can name without a schema,
+        and each is described as the table that name runs against. The search
+        path is the session's own, never ``SET`` here, so it is the one query
+        execution gets from the same connect keywords.
 
         Everything touching the driver lives here so the connection and cursor
         are created, used and closed by the same thread. Closing them from the
@@ -286,14 +281,23 @@ class PostgresLoader(BaseLoader):
             with deadline_guard(
                 conn, Config.DB_SCHEMA_TIMEOUT, "schema introspection"
             ):
-                # Set the session search_path to the parsed schema so
-                # unqualified table references resolve correctly.
-                cursor.execute(
-                    sql.SQL("SET search_path TO {}").format(sql.Identifier(schema))
-                )
+                schemas = PostgresLoader.session_schemas(cursor)
+                if not schemas:
+                    logging.warning(
+                        "PostgreSQL search_path names no schema that exists "
+                        "and may be used; no tables to index"
+                    )
 
-                entities = PostgresLoader.extract_tables_info(cursor, schema)
-                relationships = PostgresLoader.extract_relationships(cursor, schema)
+                entities: Dict[str, Any] = {}
+                relationships: Dict[str, List[Dict[str, str]]] = {}
+                for schema in schemas:
+                    # Disjoint by construction: a name reaches one table only.
+                    entities.update(PostgresLoader.extract_tables_info(cursor, schema))
+                    # Constraint names are unique per table, not per database,
+                    # so append rather than overwrite, as within one schema.
+                    schema_relationships = PostgresLoader.extract_relationships(cursor, schema)
+                    for name, rels in schema_relationships.items():
+                        relationships.setdefault(name, []).extend(rels)
             return entities, relationships
         finally:
             # A raise from cleanup (e.g. on a socket the deadline guard shut
@@ -317,17 +321,16 @@ class PostgresLoader(BaseLoader):
         Args:
             connection_url: PostgreSQL connection URL in format:
                         postgresql://username:password@host:port/database
-                        Optionally with schema via options parameter:
+                        Optionally with a search path via the options parameter:
                         postgresql://...?options=-csearch_path%3Dschema_name
+                        Without one, ``PGOPTIONS`` or the server's default
+                        applies, exactly as it does when queries run.
             db: Optional FalkorDB handle; falls back to the server singleton.
 
         Returns:
             Tuple[bool, str]: Success status and message
         """
         try:
-            # Parse schema from connection URL (defaults to 'public')
-            schema = PostgresLoader.parse_schema_from_url(connection_url)
-
             # Extract database name from connection URL
             db_name = connection_url.split('/')[-1]
             if '?' in db_name:
@@ -335,7 +338,7 @@ class PostgresLoader(BaseLoader):
 
             yield True, "Extracting table information..."
             entities, relationships = await run_introspection(
-                PostgresLoader._introspect_schema, connection_url, schema
+                PostgresLoader._introspect_schema, connection_url
             )
 
             yield True, "Loading data into graph..."
@@ -358,6 +361,12 @@ class PostgresLoader(BaseLoader):
         """
         Extract table and column information from PostgreSQL database.
 
+        Only tables that an unqualified name reaches on *cursor*'s session are
+        returned: one that an earlier schema on the search path shadows (with
+        a table, view or anything else of that name) is left out, since a
+        query naming it would run against the other one. The graph keys tables
+        by bare name, so this also keeps two schemas' tables from colliding.
+
         Args:
             cursor: Database cursor
             schema: Database schema to extract tables from (default: 'public')
@@ -367,7 +376,9 @@ class PostgresLoader(BaseLoader):
         """
         entities = {}
 
-        # Get all tables in the specified schema
+        # Get the tables in the specified schema that an unqualified name
+        # resolves to: to_regclass resolves through the session's search path,
+        # as the server will for a query's table names.
         cursor.execute("""
             SELECT table_name, table_comment
             FROM information_schema.tables t
@@ -381,6 +392,8 @@ class PostgresLoader(BaseLoader):
             ) tc ON tc.tablename = t.table_name
             WHERE t.table_schema = %s
             AND t.table_type = 'BASE TABLE'
+            AND to_regclass(quote_ident(t.table_name::text))
+                = to_regclass(quote_ident(t.table_schema::text) || '.' || quote_ident(t.table_name::text))
             ORDER BY t.table_name;
         """, (schema, schema))
 
@@ -509,6 +522,10 @@ class PostgresLoader(BaseLoader):
         """
         Extract foreign key information for a specific table.
 
+        A key whose referenced table is shadowed by an earlier schema on the
+        search path is left out: the graph would otherwise link it to the
+        same-named table that is indexed, which is not the one it references.
+
         Args:
             cursor: Database cursor
             table_name: Name of the table
@@ -532,7 +549,9 @@ class PostgresLoader(BaseLoader):
                 AND ccu.table_schema = tc.table_schema
             WHERE tc.constraint_type = 'FOREIGN KEY'
             AND tc.table_name = %s
-            AND tc.table_schema = %s;
+            AND tc.table_schema = %s
+            AND to_regclass(quote_ident(ccu.table_name::text))
+                = to_regclass(quote_ident(ccu.table_schema::text) || '.' || quote_ident(ccu.table_name::text));
         """, (table_name, schema))
 
         foreign_keys = []
@@ -550,6 +569,9 @@ class PostgresLoader(BaseLoader):
     def extract_relationships(cursor: Any, schema: str = 'public') -> Dict[str, List[Dict[str, str]]]:
         """
         Extract all relationship information from the database.
+
+        Only keys between tables that are indexed, i.e. that an unqualified
+        name reaches on *cursor*'s session (see ``extract_tables_info``).
 
         Args:
             cursor: Database cursor
@@ -574,6 +596,10 @@ class PostgresLoader(BaseLoader):
                 AND ccu.table_schema = tc.table_schema
             WHERE tc.constraint_type = 'FOREIGN KEY'
             AND tc.table_schema = %s
+            AND to_regclass(quote_ident(tc.table_name::text))
+                = to_regclass(quote_ident(tc.table_schema::text) || '.' || quote_ident(tc.table_name::text))
+            AND to_regclass(quote_ident(ccu.table_name::text))
+                = to_regclass(quote_ident(ccu.table_schema::text) || '.' || quote_ident(ccu.table_name::text))
             ORDER BY tc.table_name, tc.constraint_name;
         """, (schema,))
 
