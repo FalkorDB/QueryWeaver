@@ -44,7 +44,9 @@ def _effective_options(db_url: str) -> str:
     libpq takes ``options`` from the URL when the URL names it, and falls back
     to ``PGOPTIONS`` only when it does not. An empty ``?options=`` names it: it
     clears the server-wide default rather than inheriting it, so blank values
-    have to be kept to tell it apart from no ``options`` at all.
+    have to be kept to tell it apart from no ``options`` at all. Named more
+    than once, the last occurrence is the one libpq keeps, so it is ours too:
+    taking the first let ``?options=&options=-c role=reader`` drop the role.
 
     Connecting and schema loading both read this, so the schema QueryWeaver
     indexes is the one an unqualified table name resolves to when the query
@@ -52,7 +54,7 @@ def _effective_options(db_url: str) -> str:
     """
     url_params = parse_qs(urlparse(db_url).query, keep_blank_values=True)
     if "options" in url_params:
-        return url_params["options"][0]
+        return url_params["options"][-1]
     return os.environ.get("PGOPTIONS", "")
 
 
@@ -163,12 +165,19 @@ class PostgresLoader(BaseLoader):
             if not options_str:
                 return 'public'
 
-            # Parse -c search_path=value from options
-            # Format can be: -csearch_path=schema or -c search_path=schema
-            # Match comma-separated schema tokens (supports spaces after commas).
-            match = re.search(r'-c\s*search_path\s*=\s*([^\s,]+(?:\s*,\s*[^\s,]+)*)', options_str, re.IGNORECASE)
-            if match:
-                search_path = match.group(1)
+            # Parse the search_path directive from the options, in either
+            # form PostgreSQL accepts: -c search_path=x (also -csearch_path=x)
+            # or --search_path=x, with a hyphen allowed in place of the
+            # underscore. Match comma-separated schema tokens (spaces after
+            # commas allowed). When it is set more than once the server
+            # applies the last one, so that is the one to index.
+            matches = re.findall(
+                r'(?:-c\s*|--)search[-_]path\s*=\s*([^\s,]+(?:\s*,\s*[^\s,]+)*)',
+                options_str,
+                re.IGNORECASE,
+            )
+            if matches:
+                search_path = matches[-1]
                 schemas = search_path.split(',')
                 for s in schemas:
                     s = s.strip().strip('"\'')

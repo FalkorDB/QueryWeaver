@@ -308,6 +308,29 @@ def test_postgres_an_empty_url_options_value_clears_pgoptions(monkeypatch, budge
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
+    "query, kept, dropped",
+    [
+        # A blank first value must not win over the restriction after it.
+        ("options=&options=-c%20role%3Dreader", "role=reader", None),
+        ("options=-c%20role%3Dwide&options=-c%20role%3Dreader", "role=reader", "role=wide"),
+    ],
+)
+def test_postgres_a_repeated_options_parameter_uses_the_last_like_libpq(query, kept, dropped):
+    """libpq keeps the last occurrence of a repeated URL parameter.
+
+    Taking the first let ``?options=&options=-c role=reader`` replace the role
+    restriction with a timeout-only string, connecting with broader privileges.
+    """
+    kwargs = PostgresLoader._execution_connect_kwargs(f"{PG_URL}?{query}")
+
+    assert kept in kwargs["options"]
+    if dropped:
+        assert dropped not in kwargs["options"]
+    assert "statement_timeout=" in kwargs["options"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
     "pgoptions, expected_s",
     [
         ("-c statement_timeout=0", None),

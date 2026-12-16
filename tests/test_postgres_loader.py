@@ -197,6 +197,35 @@ class TestParseSchemaFromUrl(unittest.TestCase):
         url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3Dtenant%2541"
         self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant%41')
 
+    def test_the_long_form_search_path_is_understood(self):
+        """PostgreSQL also takes --search_path=x and --search-path=x.
+
+        Missing it indexed 'public' while the connection resolved names in the
+        schema the long form named.
+        """
+        for pgoptions in ("--search_path=tenant", "--search-path=tenant", "-c search-path=tenant"):
+            with self.subTest(pgoptions=pgoptions):
+                os.environ["PGOPTIONS"] = pgoptions
+                url = "postgresql://user:pass@localhost:5432/mydb"
+                self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant')
+        os.environ.pop("PGOPTIONS")
+        url = "postgresql://user:pass@localhost:5432/mydb?options=--search_path%3Dsales"
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'sales')
+
+    def test_the_last_search_path_directive_wins(self):
+        """The server applies the last of repeated directives, so index that."""
+        os.environ["PGOPTIONS"] = "-c search_path=public -c search_path=tenant"
+        url = "postgresql://user:pass@localhost:5432/mydb"
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant')
+
+    def test_a_repeated_options_parameter_uses_the_last(self):
+        """libpq keeps the last ``options`` in a URL, and so does the schema."""
+        url = (
+            "postgresql://user:pass@localhost:5432/mydb"
+            "?options=-csearch_path%3Dpublic&options=-csearch_path%3Dsales"
+        )
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'sales')
+
     def test_an_empty_options_value_clears_pgoptions(self):
         """An explicit empty ?options= opts out of PGOPTIONS, as in libpq."""
         os.environ["PGOPTIONS"] = "-c search_path=tenant"
