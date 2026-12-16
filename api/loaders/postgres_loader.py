@@ -38,6 +38,24 @@ _STATEMENT_TIMEOUT_RE = re.compile(
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
 
+def _effective_options(db_url: str) -> str:
+    """The startup options a connection to *db_url* gets, before our timeout.
+
+    libpq takes ``options`` from the URL when the URL names it, and falls back
+    to ``PGOPTIONS`` only when it does not. An empty ``?options=`` names it: it
+    clears the server-wide default rather than inheriting it, so blank values
+    have to be kept to tell it apart from no ``options`` at all.
+
+    Connecting and schema loading both read this, so the schema QueryWeaver
+    indexes is the one an unqualified table name resolves to when the query
+    runs -- a ``search_path`` in ``PGOPTIONS`` applies to both or to neither.
+    """
+    url_params = parse_qs(urlparse(db_url).query, keep_blank_values=True)
+    if "options" in url_params:
+        return url_params["options"][0]
+    return os.environ.get("PGOPTIONS", "")
+
+
 class PostgreSQLQueryError(Exception):
     """Exception raised when PostgreSQL query execution fails."""
 
@@ -121,10 +139,14 @@ class PostgresLoader(BaseLoader):
     @staticmethod
     def parse_schema_from_url(connection_url: str) -> str:
         """
-        Parse the search_path from the connection URL's options parameter.
+        Parse the search_path from the connection's startup options.
 
         The options parameter follows PostgreSQL's libpq format:
         postgresql://user:pass@host:port/db?options=-csearch_path%3Dschema_name
+
+        These are the options the connection really starts with -- the URL's,
+        or ``PGOPTIONS`` when the URL names none (see ``_effective_options``) --
+        so the schema indexed here is the one queries later resolve names in.
 
         Args:
             connection_url: PostgreSQL connection URL
@@ -133,14 +155,11 @@ class PostgresLoader(BaseLoader):
             The first schema from search_path, or 'public' if not specified
         """
         try:
-            parsed = urlparse(connection_url)
-            query_params = parse_qs(parsed.query)
-
-            options = query_params.get('options', [])
+            options = _effective_options(connection_url)
             if not options:
                 return 'public'
 
-            options_str = unquote(options[0])
+            options_str = unquote(options)
 
             # Parse -c search_path=value from options
             # Format can be: -csearch_path=schema or -c search_path=schema
@@ -667,14 +686,12 @@ class PostgresLoader(BaseLoader):
         when the URL names no options, so an operator can set something like
         ``-c role=app_reader`` once for every connection -- and the ``options``
         keyword below would silently drop it. A URL without options therefore
-        starts from ``PGOPTIONS``, exactly as libpq would; a URL with options
-        replaces it, also as libpq would. Either way the timeout clamp applies.
+        starts from ``PGOPTIONS``, exactly as libpq would; a URL with options,
+        even an empty ``?options=``, replaces it, also as libpq would. Either
+        way the timeout clamp applies.
         """
         url_params = parse_qs(urlparse(db_url).query)
-        if "options" in url_params:
-            url_options = url_params["options"][0]
-        else:
-            url_options = os.environ.get("PGOPTIONS", "")
+        url_options = _effective_options(db_url)
         kwargs: Dict[str, Any] = {}
 
         # The configured value is a maximum, not a default: a URL may tighten

@@ -291,6 +291,22 @@ def test_postgres_url_options_replace_pgoptions_as_libpq_does(monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("budget_attr", ["DB_STATEMENT_TIMEOUT", "DB_SCHEMA_TIMEOUT"])
+def test_postgres_an_empty_url_options_value_clears_pgoptions(monkeypatch, budget_attr):
+    """``?options=`` names options, so libpq uses it -- empty -- not PGOPTIONS.
+
+    The URL parser drops blank values by default, which made an explicit opt-out
+    look like no options at all and brought the server-wide role back.
+    """
+    monkeypatch.setenv("PGOPTIONS", "-c role=app_reader -c search_path=tenant")
+    budget = getattr(Config, budget_attr)
+
+    kwargs = PostgresLoader._connect_kwargs(f"{PG_URL}?options=", budget)
+
+    assert kwargs["options"] == f"-c statement_timeout={budget * 1000}"
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "pgoptions, expected_s",
     [
