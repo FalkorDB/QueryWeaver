@@ -7,7 +7,7 @@ import datetime
 import decimal
 import logging
 from typing import AsyncGenerator, Dict, Any, List, Tuple
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs
 
 import psycopg2
 from psycopg2 import sql
@@ -155,11 +155,13 @@ class PostgresLoader(BaseLoader):
             The first schema from search_path, or 'public' if not specified
         """
         try:
-            options = _effective_options(connection_url)
-            if not options:
+            # Already plain text: parse_qs decoded the URL's value once, and
+            # PGOPTIONS was never URL-encoded. Decoding again would read a
+            # schema named "tenant%41" as "tenantA" -- not the schema the
+            # connection uses.
+            options_str = _effective_options(connection_url)
+            if not options_str:
                 return 'public'
-
-            options_str = unquote(options)
 
             # Parse -c search_path=value from options
             # Format can be: -csearch_path=schema or -c search_path=schema

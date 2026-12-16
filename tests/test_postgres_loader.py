@@ -179,6 +179,24 @@ class TestParseSchemaFromUrl(unittest.TestCase):
         url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3Dsales"
         self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'sales')
 
+    def test_a_percent_in_a_pgoptions_schema_name_is_kept(self):
+        """PGOPTIONS is a raw libpq string, never URL-encoded.
+
+        Decoding it would index "tenantA" while the connection uses "tenant%41".
+        """
+        os.environ["PGOPTIONS"] = '-c search_path="tenant%41"'
+        url = "postgresql://user:pass@localhost:5432/mydb"
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant%41')
+
+    def test_a_percent_in_a_url_schema_name_is_decoded_once(self):
+        """A URL encodes "%" as "%25"; one decode gives the name back.
+
+        Decoding twice turned "tenant%2541" into "tenantA" rather than the
+        "tenant%41" the connection gets from libpq.
+        """
+        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3Dtenant%2541"
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant%41')
+
     def test_an_empty_options_value_clears_pgoptions(self):
         """An explicit empty ?options= opts out of PGOPTIONS, as in libpq."""
         os.environ["PGOPTIONS"] = "-c search_path=tenant"
