@@ -165,7 +165,10 @@ export const extractTablesFromSQL = (sql: string): string[] => {
 
   const keywordRe = /\b(from|join|update|into)\b/gi;
   const referenceRe = new RegExp(`^\\s*(${IDENTIFIER})`, 'i');
-  const aliasRe = /^\s+(?:as\s+)?([A-Za-z_][\w$]*)/i;
+  // An alias is a bare word or a quoted name (`AS "o"`, `[o]`). Only a bare
+  // one can be a keyword in disguise; a quoted alias needs no space before it.
+  const aliasRe = new RegExp(
+    `^(?:\\s+as\\b)?\\s*(?:${QUOTED})|^\\s+(?:as\\s+)?(${BARE})`, 'i');
 
   let keyword: RegExpExecArray | null;
   while ((keyword = keywordRe.exec(masked)) !== null) {
@@ -185,7 +188,7 @@ export const extractTablesFromSQL = (sql: string): string[] => {
       if (!acceptsList) break;
 
       const alias = cleaned.slice(index).match(aliasRe);
-      if (alias && !RESERVED.has(alias[1].toLowerCase())) {
+      if (alias && !(alias[1] && RESERVED.has(alias[1].toLowerCase()))) {
         index += alias[0].length;
       }
 

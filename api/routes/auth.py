@@ -444,11 +444,17 @@ async def email_signup(request: Request, signup_data: EmailSignupRequest) -> JSO
         )
 
 def _code_refused() -> JSONResponse:
-    """The one answer every refused verification code gets."""
+    """The one answer every refused verification code gets.
+
+    It has to work for every reason a code is refused, because it must not say
+    which one it was. That includes a signup voided by running out of guesses,
+    which a resend cannot revive -- only signing up again does -- so the way
+    out it offers covers both.
+    """
     return JSONResponse(
         {"success": False,
          "error": "That code is not valid or has expired. "
-                  "Request a new one and try again."},
+                  "Request a new code, or sign up again if none arrives."},
         status_code=status.HTTP_400_BAD_REQUEST
     )
 
