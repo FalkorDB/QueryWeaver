@@ -208,13 +208,14 @@ class TestEmailSignupPending:
         assert "ticket-abc" not in mock_send.await_args.args
 
     @pytest.mark.asyncio
+    @patch("api.routes.auth.revert_verification_send", new_callable=AsyncMock)
     @patch("api.routes.auth.discard_pending_signup", new_callable=AsyncMock)
     @patch("api.routes.auth.send_verification_code", new_callable=AsyncMock)
     @patch("api.routes.auth.start_pending_signup", new_callable=AsyncMock)
     @patch("api.routes.auth._email_account_exists", new_callable=AsyncMock)
     @patch("api.routes.auth._is_email_auth_enabled", return_value=True)
     async def test_undeliverable_mail_is_reported_and_rolled_back(
-        self, _enabled, mock_exists, mock_start, mock_send, mock_discard
+        self, _enabled, mock_exists, mock_start, mock_send, mock_discard, mock_revert
     ):
         # Answering 202 here would leave the user waiting for a mail that was
         # never sent, and the dead record would burn the rate limit on retry.
@@ -229,7 +230,11 @@ class TestEmailSignupPending:
         )
 
         assert response.status_code == 503
-        mock_discard.assert_awaited_once()
+        # Rolled back by the code this request issued, never by address alone:
+        # a newer signup for the address may have been sent in the meantime.
+        mock_revert.assert_awaited_once()
+        assert mock_revert.await_args.args[1] is mock_start.return_value
+        mock_discard.assert_not_called()
 
     @pytest.mark.asyncio
     @patch("api.routes.auth.revert_verification_send", new_callable=AsyncMock)

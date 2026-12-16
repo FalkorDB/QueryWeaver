@@ -243,7 +243,29 @@ class TestRedeeming:
 
         assert pending is None
         assert result == ev.RESULT_INVALID
-        assert await _record(graph) is not None
+        stored = await _record(graph)
+        assert stored is not None
+        # It could never have redeemed the code, so it costs the signup nothing.
+        assert stored["attempts"] == 0
+
+    @pytest.mark.asyncio
+    async def test_an_older_ticket_cannot_run_out_a_newer_signup(self, graph, monkeypatch):
+        # Whoever submitted the address first keeps that signup's ticket after
+        # the owner signs up again. Guessing with it must not spend -- and so
+        # cannot void -- the owner's newer signup.
+        monkeypatch.setenv("EMAIL_VERIFICATION_MAX_ATTEMPTS", "3")
+        stale = await ev.start_pending_signup("new@example.com", "Mal", "Lory", "hash-m")
+        owner = await ev.start_pending_signup("new@example.com", "Ada", "Lovelace", "hash-a")
+
+        for guess in (_wrong(owner.code), owner.code, stale.code, _wrong(owner.code)):
+            _, result = await ev.consume_pending_signup("new@example.com", guess, stale.ticket)
+            assert result == ev.RESULT_INVALID
+
+        assert (await _record(graph))["attempts"] == 0
+        pending, result = await ev.consume_pending_signup(
+            "new@example.com", owner.code, owner.ticket
+        )
+        assert result == ev.RESULT_OK and pending.password_hash == "hash-a"
 
     @pytest.mark.asyncio
     async def test_wrong_guesses_run_out(self, graph, monkeypatch):
@@ -446,6 +468,30 @@ class TestRedeeming:
         assert stored["password_hash"] == "hash-b"
         retried, result = await ev.consume_pending_signup("new@example.com", b.code, b.ticket)
         assert result == ev.RESULT_OK and retried.password_hash == "hash-b"
+
+    @pytest.mark.asyncio
+    async def test_a_failed_first_send_removes_its_own_record(self, graph):
+        issue = await ev.start_pending_signup("new@example.com", "Ada", "Lovelace", "hash")
+        assert not issue.displaced
+
+        await ev.revert_verification_send("new@example.com", issue)
+
+        assert await _record(graph) is None
+
+    @pytest.mark.asyncio
+    async def test_a_slow_failed_send_leaves_a_newer_signup_standing(self, graph):
+        # The first send hangs past the resend interval; a second signup for the
+        # address replaces the record and its mail goes out; then the first send
+        # fails. Undoing it must not take the second signup with it.
+        slow = await ev.start_pending_signup("new@example.com", "Mal", "Lory", "hash-m")
+        newer = await ev.start_pending_signup("new@example.com", "Ada", "Lovelace", "hash-a")
+
+        await ev.revert_verification_send("new@example.com", slow)
+
+        pending, result = await ev.consume_pending_signup(
+            "new@example.com", newer.code, newer.ticket
+        )
+        assert result == ev.RESULT_OK and pending.password_hash == "hash-a"
 
     @pytest.mark.asyncio
     async def test_discarding_removes_the_record(self, graph):

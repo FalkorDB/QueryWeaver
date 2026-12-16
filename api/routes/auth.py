@@ -398,16 +398,12 @@ async def email_signup(request: Request, signup_data: EmailSignupRequest) -> JSO
             return _signup_accepted(email)
 
         if not await send_verification_code(email, first_name, issue.code):
-            if issue.displaced:
-                # This address already had a record before the failed send: a
-                # live code the user may be holding, or the send counters of a
-                # voided signup. Put it back rather than deleting it, which
-                # would lose the code or reset the send limit.
-                await revert_verification_send(email, issue)
-            else:
-                # Nothing was displaced, so the record is dead weight that would
-                # only burn the rate limit on the retry.
-                await discard_pending_signup(email)
+            # Undo this send and nothing else. A record it displaced -- a live
+            # code the user may be holding, or a voided signup's send counters
+            # -- is put back; one it created is deleted. Both match the code
+            # this request issued, so a newer signup for the address that got
+            # its mail out while this send was failing is left standing.
+            await revert_verification_send(email, issue)
             logging.error("Could not send the verification email for %s",
                           _sanitize_for_log(email))
             return JSONResponse(
