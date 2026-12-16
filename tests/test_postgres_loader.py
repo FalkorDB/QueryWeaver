@@ -311,6 +311,9 @@ class TestSessionSchemaIntrospection(unittest.TestCase):
             ("", '-c search_path="my\\ tenant"'),
             ("?options=-c%20search_path%3D%22my%5C%20tenant%22", "-c search_path=ignored"),
             ("?options=--search-path%3Dsales%20-c%20search_path%3Dtenant", None),
+            # A search_path inside another option's value is not one.
+            ("", "-c search_path=tenant -c application_name=--search_path=decoy"),
+            ("?options=-c%20search_path%3Dtenant%20-c%20application_name%3D--search_path%3Ddecoy", None),
         ]
         for query, pgoptions in cases:
             with self.subTest(query=query, pgoptions=pgoptions):

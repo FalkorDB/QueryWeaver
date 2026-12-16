@@ -13,7 +13,7 @@ it is unset. It creates and drops its own database and role.
 """
 
 import os
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import quote, urlparse, urlunparse
 
 import psycopg2
 import pytest
@@ -33,7 +33,8 @@ pytestmark = [
 ]
 
 # The role's own schema (what "$user" resolves to), a tenant schema, one whose
-# name needs quoting and escaping, and one whose view shadows a public table.
+# name needs quoting and escaping, one whose view shadows a public table, and a
+# decoy that only ever appears inside another option's value.
 # Same-named tables carry a column naming their schema, so it is visible which
 # one a query reached. The role owns all of it: information_schema shows a
 # table's foreign keys only to its owner.
@@ -42,6 +43,7 @@ FIXTURE = f"""
     CREATE SCHEMA tenant AUTHORIZATION {ROLE};
     CREATE SCHEMA "my tenant" AUTHORIZATION {ROLE};
     CREATE SCHEMA viewer AUTHORIZATION {ROLE};
+    CREATE SCHEMA decoy AUTHORIZATION {ROLE};
     GRANT CREATE ON SCHEMA public TO {ROLE};
     SET ROLE {ROLE};
 
@@ -52,6 +54,7 @@ FIXTURE = f"""
     CREATE TABLE {ROLE}.orders (id int PRIMARY KEY, in_user_schema text);
     CREATE TABLE tenant.orders (id int PRIMARY KEY, in_tenant text);
     CREATE TABLE "my tenant".accounts (id int PRIMARY KEY, in_my_tenant text);
+    CREATE TABLE decoy.orders (id int PRIMARY KEY, in_decoy text);
     CREATE VIEW viewer.products AS SELECT 1 AS id, 'view'::text AS in_viewer;
 
     INSERT INTO public.orders VALUES (1, 'public');
@@ -61,6 +64,7 @@ FIXTURE = f"""
     INSERT INTO {ROLE}.orders VALUES (1, 'user');
     INSERT INTO tenant.orders VALUES (1, 'tenant');
     INSERT INTO "my tenant".accounts VALUES (1, 'my tenant');
+    INSERT INTO decoy.orders VALUES (1, 'decoy');
     RESET ROLE;
 """
 
@@ -177,6 +181,26 @@ def test_url_options_replace_pgoptions(reader_url, monkeypatch):
     tables, _keys = _load(f"{reader_url}?options=-c%20search_path%3Dpublic")
 
     assert tables == {"orders": {"id", "in_public"}, **PUBLIC}
+
+
+@pytest.mark.parametrize("source", ["url", "pgoptions"])
+def test_a_search_path_inside_another_options_value_is_not_one(reader_url, monkeypatch, source):
+    """``application_name=--search_path=decoy`` sets an application name.
+
+    The server reads options one argument at a time, so ``search_path`` stays
+    ``tenant``. The parser's pattern had no option boundary and took the last
+    match, so it indexed ``decoy.orders`` while queries ran on ``tenant.orders``.
+    """
+    options = "-c search_path=tenant -c application_name=--search_path=decoy"
+    if source == "url":
+        url = f"{reader_url}?options={quote(options)}"
+    else:
+        monkeypatch.setenv("PGOPTIONS", options)
+        url = reader_url
+
+    tables, _keys = _load(url)
+
+    assert tables == {"orders": {"id", "in_tenant"}}
 
 
 @pytest.mark.parametrize("source", ["url", "pgoptions"])
