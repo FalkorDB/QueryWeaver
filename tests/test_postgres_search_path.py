@@ -120,30 +120,42 @@ def _drop(cursor):
 
 @pytest.fixture(scope="module")
 def reader_url():
-    """A database laid out as above, and a URL for the role that reads it."""
-    conn = _admin()
-    try:
-        cursor = conn.cursor()
-        _drop(cursor)
-        cursor.execute(
-            sql.SQL("CREATE ROLE {} LOGIN PASSWORD %s").format(sql.Identifier(ROLE)), (ROLE,)
-        )
-        cursor.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(DATABASE)))
-        setup = _admin(DATABASE)
-        try:
-            setup.cursor().execute(FIXTURE)
-        finally:
-            setup.close()
+    """A database laid out as above, and a URL for the role that reads it.
 
-        parsed = urlparse(ADMIN_URL)
-        yield urlunparse(parsed._replace(
-            netloc=f"{ROLE}:{ROLE}@{parsed.hostname}:{parsed.port or 5432}",
-            path=f"/{DATABASE}",
-            query="",
-        ))
-        _drop(cursor)
-    finally:
-        conn.close()
+    The admin connections must not pick up a PGOPTIONS from the developer's
+    shell: a ``-c role=...`` there would run this setup as a role that cannot
+    create roles or databases. The function-scoped fixture below clears it too
+    late for them, so it is cleared here for the module; each case still sets
+    its own on the reader's connections.
+    """
+    with pytest.MonkeyPatch.context() as env:
+        env.delenv("PGOPTIONS", raising=False)
+        conn = _admin()
+        try:
+            cursor = conn.cursor()
+            _drop(cursor)
+            cursor.execute(
+                sql.SQL("CREATE ROLE {} LOGIN PASSWORD %s").format(sql.Identifier(ROLE)), (ROLE,)
+            )
+            cursor.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(DATABASE)))
+            setup = _admin(DATABASE)
+            try:
+                setup.cursor().execute(FIXTURE)
+            finally:
+                setup.close()
+
+            # Only the credentials change. Host and port are kept as written,
+            # so an IPv6 host keeps its brackets ("[::1]:5432").
+            parsed = urlparse(ADMIN_URL)
+            host_and_port = parsed.netloc.rpartition("@")[2]
+            yield urlunparse(parsed._replace(
+                netloc=f"{ROLE}:{ROLE}@{host_and_port}",
+                path=f"/{DATABASE}",
+                query="",
+            ))
+            _drop(cursor)
+        finally:
+            conn.close()
 
 
 @pytest.fixture(autouse=True)
