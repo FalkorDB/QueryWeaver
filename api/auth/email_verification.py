@@ -311,6 +311,18 @@ _REVERT_SEND = """
         SET p.last_sent_at = $now
 """
 
+# Undoes a send that displaced nothing: the record exists only because of it,
+# so there is nothing to put back and it goes. Matched on the hash it wrote for
+# the same reason as ``_REVERT_SEND``: a slow transport can fail after the
+# resend interval has passed, by which time a newer signup for the address may
+# have replaced this record and got its own mail out. Deleting by address alone
+# took that one with it, and its owner's code stopped working.
+_DISCARD_SEND = """
+        MATCH (p:PendingSignup {email: $email})
+        WHERE p.code_hash = $code_hash
+        DELETE p
+"""
+
 
 def _throttle_params(now: int) -> dict:
     """The parameters ``_SEND_GUARD`` reads."""
@@ -395,25 +407,24 @@ async def refresh_pending_signup(email: str) -> CodeIssue:
 async def revert_verification_send(email: str, issue: CodeIssue) -> None:
     """Give back a send whose mail never left. Best-effort; never fatal.
 
-    Puts the record back exactly as it stood, so a transport failure costs the
-    user neither their send budget nor the code they may already be holding --
-    and a voided signup keeps the send counters it was kept for. Only for a send
-    that displaced a record (see ``CodeIssue.displaced``) -- there is nothing to
-    restore a record to if this call is what created it, and
-    ``discard_pending_signup`` is the right way to undo that.
+    A send that displaced a record (see ``CodeIssue.displaced``) puts it back
+    exactly as it stood, so a transport failure costs the user neither their
+    send budget nor the code they may already be holding -- and a voided signup
+    keeps the send counters it was kept for. A send that displaced nothing
+    created the record, which is then deleted rather than left to burn the rate
+    limit on the retry. Either way only the record this send wrote is touched:
+    if another request has issued a code since, this is a no-op.
     """
-    if not issue.issued or not issue.displaced:
+    if not issue.issued:
         return
+    params = {"email": email, "code_hash": hash_code(issue.code)}
+    if issue.displaced:
+        query = _REVERT_SEND
+        params.update(previous=issue.previous, now=_now_ms())
+    else:
+        query = _DISCARD_SEND
     try:
-        await _graph().query(
-            _REVERT_SEND,
-            {
-                "email": email,
-                "code_hash": hash_code(issue.code),
-                "previous": issue.previous,
-                "now": _now_ms(),
-            },
-        )
+        await _graph().query(query, params)
     except Exception as e:  # pylint: disable=broad-exception-caught
         logging.warning("Could not revert a failed verification send: %s", e)
 
@@ -438,10 +449,17 @@ async def revert_verification_send(email: str, issue: CodeIssue) -> None:
 # it, and the next submission then started a fresh send budget at once, so
 # "submit, guess wrong five times" became a loop that mailed an address as fast
 # as it could run.
+#
+# Only a guess carrying the record's current ticket is charged. One with any
+# other ticket can never redeem the code, so leaving it uncharged helps nobody
+# guess; charging it let a browser holding an *older* signup's ticket for the
+# address -- anyone who submitted it first -- spend a newer signup's budget and
+# void it without ever holding its ticket. The refusal looks the same either way.
 _REDEEM_CODE = """
         MATCH (p:PendingSignup {email: $email})
         WHERE p.attempts < $max_attempts
         WITH p,
+             coalesce(p.ticket_hash = $ticket_hash, false) AS ours,
              coalesce(p.code_hash = $code_hash AND p.ticket_hash = $ticket_hash,
                       false) AS matched,
              p.expires_at >= $now AS live,
@@ -449,9 +467,9 @@ _REDEEM_CODE = """
              p.last_name AS last_name,
              p.password_hash AS password_hash,
              properties(p) AS snapshot
-        SET p.attempts = CASE WHEN matched THEN p.attempts ELSE p.attempts + 1 END
+        SET p.attempts = CASE WHEN ours AND NOT matched THEN p.attempts + 1 ELSE p.attempts END
         WITH p, matched, live, first_name, last_name, password_hash, snapshot,
-             NOT matched AND p.attempts >= $max_attempts AS exhausted
+             ours AND NOT matched AND p.attempts >= $max_attempts AS exhausted
         FOREACH (_ IN CASE WHEN exhausted THEN [1] ELSE [] END |
             SET p.code_hash = NULL,
                 p.ticket_hash = NULL,
@@ -504,6 +522,8 @@ async def consume_pending_signup(
     A wrong guess is charged against the record's attempt budget in the same
     query that checks it, and running that budget out voids the pending signup.
     That, rather than the length of the code, is what makes six digits enough.
+    Only guesses carrying the current ticket are charged: no other guess can
+    redeem the code, and charging them would let a stale ticket void the signup.
 
     Lookup is by code *hash*, an exact match on a stored value, so there is no
     secret-dependent comparison here for timing to leak.

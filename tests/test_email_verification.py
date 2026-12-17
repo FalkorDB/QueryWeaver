@@ -344,10 +344,10 @@ class TestRevertVerificationSend:
         assert params["previous"] == self._issued().previous
 
     @pytest.mark.asyncio
-    async def test_a_send_that_displaced_nothing_is_not_reverted(self):
-        # There is no record to restore this one to. Reverting anyway would
-        # write back the bare node the MERGE created, leaving a husk behind;
-        # discarding it is the caller's job.
+    async def test_a_send_that_displaced_nothing_deletes_only_its_own_record(self):
+        # There is no record to restore this one to -- writing back the bare
+        # node the MERGE created would leave a husk -- so it is deleted. By its
+        # code, not its address: a newer signup may hold the address by now.
         graph = _FakeGraph([])
         with _patch_graph(graph):
             await ev.revert_verification_send(
@@ -355,7 +355,10 @@ class TestRevertVerificationSend:
                 ev.CodeIssue(code="123456", previous={"email": "new@example.com"}),
             )
 
-        assert graph.calls == []
+        cypher, params = graph.calls[-1]
+        assert "DELETE p" in cypher and "SET p = $previous" not in cypher
+        assert "WHERE p.code_hash = $code_hash" in cypher
+        assert params["code_hash"] == ev.hash_code("123456")
 
     @pytest.mark.asyncio
     async def test_a_code_issued_since_is_left_alone(self):
@@ -546,8 +549,9 @@ class TestConsumePendingSignup:
         assert result == ev.RESULT_EXPIRED
         cypher, params = graph.calls[0]
         assert "CASE WHEN matched AND live THEN [1] ELSE [] END | DELETE p" in cypher
-        # The code was right, so the guess is not charged.
-        assert "CASE WHEN matched THEN p.attempts ELSE p.attempts + 1 END" in cypher
+        # The code was right, so the guess is not charged; nor is one carrying
+        # some other signup's ticket, which could never have redeemed it.
+        assert "CASE WHEN ours AND NOT matched THEN p.attempts + 1 ELSE p.attempts END" in cypher
         assert params["now"] > 0
 
     @pytest.mark.asyncio
