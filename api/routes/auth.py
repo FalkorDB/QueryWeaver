@@ -9,6 +9,7 @@ import os
 import re
 
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urljoin
 
 from authlib.integrations.starlette_client import OAuth
@@ -32,11 +33,14 @@ from api.auth.browser_session import (
 )
 from api.auth.email_verification import (
     RESULT_OK,
+    PendingSignup,
     code_ttl_seconds,
     consume_pending_signup,
     discard_pending_signup,
     refresh_pending_signup,
     resend_interval_seconds,
+    restore_pending_signup,
+    restored_code_expired,
     revert_verification_send,
     send_verification_code,
     start_pending_signup,
@@ -52,6 +56,13 @@ GENERAL_PREFIX = os.getenv("GENERAL_PREFIX")
 # Keeps /auth-status responsive while FalkorDB is down: the repair is
 # best-effort and retried on the next poll.
 PROVISIONING_RETRY_TIMEOUT_SECONDS = 2.0
+
+# How long a login waits for the Organizations-graph write before establishing
+# the session without it. A FalkorDB that refuses connections fails fast on its
+# own; this covers one that accepts them and then never answers, which would
+# otherwise hold the login redirect open indefinitely. Longer than the retry
+# bound because a first login creates the user, not just repairs it.
+LOGIN_PROVISIONING_TIMEOUT_SECONDS = 5.0
 
 # Router
 auth_router = APIRouter(tags=["Authentication"])
@@ -237,7 +248,9 @@ async def _complete_login(request: Request, provider: str, user_data: dict) -> N
     Order matters: the signed session cookie *is* the browser's credential, so it
     is established regardless of whether the Organizations-graph write lands. A
     FalkorDB outage during login therefore costs the user their stored profile
-    (retried later from ``/auth-status``), not their ability to log in.
+    (retried later from ``/auth-status``), not their ability to log in. The write
+    is bounded by ``LOGIN_PROVISIONING_TIMEOUT_SECONDS``, so that holds for a
+    FalkorDB that hangs as well as for one that refuses connections.
 
     No API token is minted here. The browser never receives one — storing a
     bearer credential in a cookie put it on disk in clear text for the whole of
@@ -264,7 +277,14 @@ async def _complete_login(request: Request, provider: str, user_data: dict) -> N
             detail="Authentication handler not configured",
         )
 
-    provisioned = bool(await handler(provider, user_data, None))
+    try:
+        provisioned = bool(await asyncio.wait_for(
+            handler(provider, user_data, None),
+            timeout=LOGIN_PROVISIONING_TIMEOUT_SECONDS,
+        ))
+    except asyncio.TimeoutError:
+        logging.warning("The user store did not answer during the %s login", provider)
+        provisioned = False
     if not provisioned:
         logging.warning(
             "Logged in via %s from the session cookie alone; the user store write did not land",
@@ -378,15 +398,12 @@ async def email_signup(request: Request, signup_data: EmailSignupRequest) -> JSO
             return _signup_accepted(email)
 
         if not await send_verification_code(email, first_name, issue.code):
-            if issue.displaced:
-                # This address already had a live code before the failed send.
-                # Put it back rather than deleting the record: the user may be
-                # holding that code, and it is the only one that ever arrived.
-                await revert_verification_send(email, issue)
-            else:
-                # Nothing was displaced, so the record is dead weight that would
-                # only burn the rate limit on the retry.
-                await discard_pending_signup(email)
+            # Undo this send and nothing else. A record it displaced -- a live
+            # code the user may be holding, or a voided signup's send counters
+            # -- is put back; one it created is deleted. Both match the code
+            # this request issued, so a newer signup for the address that got
+            # its mail out while this send was failing is left standing.
+            await revert_verification_send(email, issue)
             logging.error("Could not send the verification email for %s",
                           _sanitize_for_log(email))
             return JSONResponse(
@@ -422,6 +439,58 @@ async def email_signup(request: Request, signup_data: EmailSignupRequest) -> JSO
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
         )
 
+def _code_refused() -> JSONResponse:
+    """The one answer every refused verification code gets.
+
+    It has to work for every reason a code is refused, because it must not say
+    which one it was. That includes a signup voided by running out of guesses,
+    which a resend cannot revive -- only signing up again does -- so the way
+    out it offers covers both.
+    """
+    return JSONResponse(
+        {"success": False,
+         "error": "That code is not valid or has expired. "
+                  "Request a new code, or sign up again if none arrives."},
+        status_code=status.HTTP_400_BAD_REQUEST
+    )
+
+
+async def _recover_signup(
+    request: Request, pending: PendingSignup
+) -> Optional[JSONResponse]:
+    """Put back a redeemed signup whose account was not created.
+
+    Returns the answer to give when retrying the same code cannot work -- the
+    record could not be put back, or its code expired while the write failed --
+    and ``None`` when it can, leaving the caller to say so.
+    """
+    if not await restore_pending_signup(pending):
+        return _restart_signup(request, pending.email)
+    if restored_code_expired(pending):
+        # Back in place with its ticket, so a resend from this browser works.
+        return _code_refused()
+    return None
+
+
+def _restart_signup(request: Request, email: str) -> JSONResponse:
+    """Answer a redeemed code whose signup could be neither finished nor put back.
+
+    The pending record is gone and the store would not take it back, so the code
+    is spent for good and "please retry" would be a promise nothing can keep.
+    Say so, and flag it so the page leaves the code screen for the signup form.
+    """
+    forget_signup_ticket(request)
+    logging.error("Could not restore the pending signup for %s after a failure",
+                  _sanitize_for_log(email))
+    return JSONResponse(
+        {"success": False,
+         "restart_signup": True,
+         "error": "We could not finish creating your account. "
+                  "Please sign up again."},
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE
+    )
+
+
 @auth_router.post("/signup/email/verify")
 async def verify_email(request: Request, verify_data: EmailVerifyRequest) -> JSONResponse:
     """Redeem a signup confirmation code.
@@ -456,12 +525,7 @@ async def verify_email(request: Request, verify_data: EmailVerifyRequest) -> JSO
     email = verify_data.email.strip().lower() if verify_data.email else ""
     code = verify_data.code.strip() if verify_data.code else ""
 
-    rejected = JSONResponse(
-        {"success": False,
-         "error": "That code is not valid or has expired. "
-                  "Request a new one and try again."},
-        status_code=status.HTTP_400_BAD_REQUEST
-    )
+    rejected = _code_refused()
 
     if not _validate_email(email) or not code:
         return rejected
@@ -482,36 +546,58 @@ async def verify_email(request: Request, verify_data: EmailVerifyRequest) -> JSO
                          _sanitize_for_log(email), result)
             return rejected
 
-        # The code is spent from here on, whatever happens next, so the ticket
-        # that went with it has nothing left to unlock.
+        # Redeeming deleted the pending signup before the account exists. Until
+        # the account write lands, any failure puts the record back and keeps
+        # the ticket, so the retry the user is told to make can still succeed.
+        try:
+            # The address may have acquired an account by another route (Google,
+            # GitHub) while the code sat unused.
+            account_exists = await _email_account_exists(pending.email)
+            created = False
+            if not account_exists:
+                # ``api_token=None``: the browser is credentialed by the session
+                # cookie, so minting a token here would only leave an orphan Token
+                # node. The password goes in with the identity: a second write
+                # could fail and leave an account that cannot be logged into and
+                # cannot be signed up for again.
+                is_new_identity, user_info = await ensure_user_in_organizations(
+                    pending.email, pending.email, pending.full_name, "email", None,
+                    password_hash=pending.password_hash,
+                )
+                created = bool(
+                    is_new_identity and user_info and user_info.get("new_identity")
+                )
+        except Exception:
+            recovery = await _recover_signup(request, pending)
+            if recovery is not None:
+                return recovery
+            raise
+
+        if not account_exists and not created:
+            logging.error("Could not create the verified account for %s",
+                          _sanitize_for_log(pending.email))
+            recovery = await _recover_signup(request, pending)
+            if recovery is not None:
+                return recovery
+            return JSONResponse(
+                {"success": False,
+                 "error": "Could not create your account. Please try again."},
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+        # The code is spent from here on, so the ticket that went with it has
+        # nothing left to unlock.
         forget_signup_ticket(request)
 
-        # The address may have acquired an account by another route (Google,
-        # GitHub) while the code sat unused. The code is spent either way.
-        if await _email_account_exists(pending.email):
+        if account_exists:
+            # The code is spent either way: it must not log anyone into an
+            # account somebody else created for the address.
             logging.info("Verification code for an address that now has an account: %s",
                          _sanitize_for_log(pending.email))
             return JSONResponse(
                 {"success": False,
                  "error": "This address already has an account. Sign in instead."},
                 status_code=status.HTTP_409_CONFLICT
-            )
-
-        # ``api_token=None``: the browser is credentialed by the session cookie,
-        # so minting a token here would only leave an orphan Token node. The
-        # password goes in with the identity: a second write could fail and
-        # leave an account that cannot be logged into and cannot be signed up
-        # for again.
-        is_new_identity, user_info = await ensure_user_in_organizations(
-            pending.email, pending.email, pending.full_name, "email", None,
-            password_hash=pending.password_hash,
-        )
-        if not (is_new_identity and user_info and user_info.get("new_identity")):
-            logging.error("Could not create the verified account for %s",
-                          _sanitize_for_log(pending.email))
-            return JSONResponse(
-                {"success": False, "error": "Could not create your account"},
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
         if not establish_browser_session(

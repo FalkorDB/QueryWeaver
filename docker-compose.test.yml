@@ -4,7 +4,8 @@
 services:
   falkordb:
     # Pin the major to avoid surprise breaks; bump deliberately when needed.
-    image: falkordb/falkordb:v4
+    # FALKORDB_TAG overrides it, e.g. FALKORDB_TAG=edge to reproduce the nightly.
+    image: falkordb/falkordb:${FALKORDB_TAG:-v4}
     ports:
       - "6379:6379"
     healthcheck:

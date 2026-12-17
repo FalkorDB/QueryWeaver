@@ -23,6 +23,16 @@ from api.loaders.snowflake_loader import SnowflakeLoader
 PG_URL = "postgresql://u:p@h:5432/db"
 
 
+@pytest.fixture(autouse=True)
+def _no_pgoptions(monkeypatch):
+    """Keep a PGOPTIONS in the developer's shell out of every expectation here.
+
+    A URL without options starts from it, as libpq does; the tests that are
+    about that set it themselves.
+    """
+    monkeypatch.delenv("PGOPTIONS", raising=False)
+
+
 @pytest.mark.unit
 def test_postgres_applies_statement_and_connect_timeouts():
     kwargs = PostgresLoader._execution_connect_kwargs(PG_URL)
@@ -246,6 +256,97 @@ def test_postgres_preserves_url_options_on_every_path(budget_attr):
     assert "role=app_reader" in kwargs["options"]
     assert "search_path=restricted" in kwargs["options"]
     assert f"-c statement_timeout={budget * 1000}" in kwargs["options"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("budget_attr", ["DB_STATEMENT_TIMEOUT", "DB_SCHEMA_TIMEOUT"])
+def test_postgres_keeps_pgoptions_when_the_url_has_none(monkeypatch, budget_attr):
+    """libpq falls back to PGOPTIONS when the URL names no options.
+
+    The ``options`` connect keyword overrides the environment as well as the
+    URL, so building it from the URL alone silently dropped a server-wide
+    ``-c role=app_reader`` -- on both connect paths.
+    """
+    monkeypatch.setenv("PGOPTIONS", "-c role=app_reader -c search_path=tenant")
+    budget = getattr(Config, budget_attr)
+
+    kwargs = PostgresLoader._connect_kwargs(PG_URL, budget)
+
+    assert kwargs["options"] == (
+        f"-c role=app_reader -c search_path=tenant -c statement_timeout={budget * 1000}"
+    )
+
+
+@pytest.mark.unit
+def test_postgres_url_options_replace_pgoptions_as_libpq_does(monkeypatch):
+    """A URL that names options is used instead of PGOPTIONS, not merged with it."""
+    monkeypatch.setenv("PGOPTIONS", "-c role=app_reader")
+
+    kwargs = PostgresLoader._execution_connect_kwargs(
+        f"{PG_URL}?options=-c%20search_path%3Dfoo"
+    )
+
+    assert "role=app_reader" not in kwargs["options"]
+    assert "search_path=foo" in kwargs["options"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("budget_attr", ["DB_STATEMENT_TIMEOUT", "DB_SCHEMA_TIMEOUT"])
+def test_postgres_an_empty_url_options_value_clears_pgoptions(monkeypatch, budget_attr):
+    """``?options=`` names options, so libpq uses it -- empty -- not PGOPTIONS.
+
+    The URL parser drops blank values by default, which made an explicit opt-out
+    look like no options at all and brought the server-wide role back.
+    """
+    monkeypatch.setenv("PGOPTIONS", "-c role=app_reader -c search_path=tenant")
+    budget = getattr(Config, budget_attr)
+
+    kwargs = PostgresLoader._connect_kwargs(f"{PG_URL}?options=", budget)
+
+    assert kwargs["options"] == f"-c statement_timeout={budget * 1000}"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "query, kept, dropped",
+    [
+        # A blank first value must not win over the restriction after it.
+        ("options=&options=-c%20role%3Dreader", "role=reader", None),
+        ("options=-c%20role%3Dwide&options=-c%20role%3Dreader", "role=reader", "role=wide"),
+    ],
+)
+def test_postgres_a_repeated_options_parameter_uses_the_last_like_libpq(query, kept, dropped):
+    """libpq keeps the last occurrence of a repeated URL parameter.
+
+    Taking the first let ``?options=&options=-c role=reader`` replace the role
+    restriction with a timeout-only string, connecting with broader privileges.
+    """
+    kwargs = PostgresLoader._execution_connect_kwargs(f"{PG_URL}?{query}")
+
+    assert kept in kwargs["options"]
+    if dropped:
+        assert dropped not in kwargs["options"]
+    assert "statement_timeout=" in kwargs["options"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "pgoptions, expected_s",
+    [
+        ("-c statement_timeout=0", None),
+        ("-c statement_timeout=999999999", None),
+        ("-c statement_timeout=1500", 1.5),
+    ],
+)
+def test_postgres_pgoptions_cannot_loosen_the_clamp(monkeypatch, pgoptions, expected_s):
+    """PGOPTIONS is clamped like URL options: it may tighten the timeout only."""
+    monkeypatch.setenv("PGOPTIONS", f"-c role=app_reader {pgoptions}")
+    ceiling_ms = Config.DB_STATEMENT_TIMEOUT * 1000
+    expected_ms = int(expected_s * 1000) if expected_s else ceiling_ms
+
+    kwargs = PostgresLoader._execution_connect_kwargs(PG_URL)
+
+    assert kwargs["options"] == f"-c role=app_reader -c statement_timeout={min(expected_ms, ceiling_ms)}"
 
 
 @pytest.mark.unit
