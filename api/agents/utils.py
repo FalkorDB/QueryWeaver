@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List
 
-from litellm import batch_completion, completion
+from litellm import batch_completion, completion, get_model_info
 from api.config import Config
 
 # Backoff between retryable failures: base doubles per attempt, capped so a
@@ -149,6 +149,17 @@ def _attempt(base_args: Dict[str, Any], remaining: float, overrides: Dict[str, A
     })
 
 
+_LOGGED_DROP_PARAMS_MODELS: set[str] = set()
+
+
+def _anthropic_model_info(model: str) -> Dict[str, Any]:
+    """Look up LiteLLM metadata for an Anthropic model, returning {} if unknown."""
+    try:
+        return get_model_info(model)
+    except Exception:  # pylint: disable=broad-exception-caught
+        return {}
+
+
 def _provider_args(model: str) -> Dict[str, Any]:
     """Request settings that depend on the provider behind *model*.
 
@@ -159,10 +170,25 @@ def _provider_args(model: str) -> Dict[str, Any]:
     if not model.startswith("anthropic/"):
         return {}
     args: Dict[str, Any] = {"drop_params": True}
+    if model not in _LOGGED_DROP_PARAMS_MODELS:
+        _LOGGED_DROP_PARAMS_MODELS.add(model)
+        logging.info(
+            "llm_call model=%s drop_params=True (unsupported sampling params "
+            "such as temperature will be dropped by LiteLLM)",
+            model,
+        )
+    info = _anthropic_model_info(model)
     if model.startswith("anthropic/claude-sonnet-5-5"):
         # Thinks by default, and thinking counts against max_tokens, which
         # several callers keep small.
         args["thinking"] = {"type": "between_tools"}
+    elif info.get("thinking_on_by_default"):
+        # Haiku 5.5, Sonnet 5, Opus 5 think by default but accept disabled.
+        args["thinking"] = {"type": "disabled"}
+    elif info.get("thinking_always_on") and info.get("supports_low_reasoning_effort"):
+        # Opus 5.5 and Fable cannot disable thinking; use low effort so small
+        # max_tokens budgets are not consumed by default-effort reasoning.
+        args["reasoning_effort"] = "low"
     return args
 
 

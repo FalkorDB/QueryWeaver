@@ -56,6 +56,45 @@ def test_sonnet_5_5_gets_no_sampling_params_and_no_upfront_thinking(call, sent):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("call", [_single, _batch])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic/claude-haiku-5-5",
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-opus-5",
+    ],
+)
+def test_thinking_on_by_default_models_disable_thinking(call, model, sent):
+    call(model)
+
+    assert len(sent) == 1, "the request never left LiteLLM"
+    assert sent[0]["max_tokens"] == 50
+    assert "temperature" not in sent[0]
+    assert "top_p" not in sent[0]
+    assert sent[0]["thinking"] == {"type": "disabled"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("call", [_single, _batch])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-fable-5",
+    ],
+)
+def test_thinking_always_on_models_use_low_effort(call, model, sent):
+    call(model)
+
+    assert len(sent) == 1, "the request never left LiteLLM"
+    assert sent[0]["max_tokens"] == 50
+    assert "temperature" not in sent[0]
+    assert "top_p" not in sent[0]
+    assert sent[0]["output_config"] == {"effort": "low"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("call", [_single, _batch])
 def test_earlier_claude_models_keep_temperature_without_top_p(call, sent):
     call("anthropic/claude-haiku-4-5")
 
@@ -74,9 +113,11 @@ def test_other_providers_are_unchanged(monkeypatch):
         raise ValueError("stop")
 
     monkeypatch.setattr(agent_utils, "completion", fake_completion)
+    monkeypatch.setattr(agent_utils.Config, "LLM_MAX_RETRIES", 0, raising=False)
     with pytest.raises(ValueError):
         agent_utils.run_completion(MESSAGES, custom_model="openai/gpt-4.1",
                                    temperature=0)
 
+    assert len(calls) == 1
     assert calls[0]["top_p"] == 1
     assert "drop_params" not in calls[0]
