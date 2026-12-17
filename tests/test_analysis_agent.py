@@ -9,7 +9,7 @@ from api.agents import analysis_agent
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize("literal", ["plain", "{", "}", 'quote " followed by {', "backslash \\"])
+@pytest.mark.parametrize("literal", ["plain", "{", "}", 'quote " followed by {', "backslash \\", "line\nbreak"])
 def test_analysis_uses_last_valid_sql(monkeypatch, literal):
     """Braces and escape sequences in a SQL literal are part of the JSON string."""
     corrected_sql = f"SELECT '{literal}'"
@@ -30,7 +30,8 @@ def test_analysis_uses_last_valid_sql(monkeypatch, literal):
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r"])
-def test_analysis_recovers_after_unterminated_string(monkeypatch, newline):
+@pytest.mark.parametrize("ending", ["", "\\"])
+def test_analysis_recovers_after_unterminated_string(monkeypatch, newline, ending):
     """An unfinished earlier candidate must not swallow the object on the next line."""
     corrected = {
         "is_sql_translatable": True,
@@ -38,7 +39,7 @@ def test_analysis_recovers_after_unterminated_string(monkeypatch, newline):
         "ambiguities": [],
         "missing_information": [],
     }
-    response = '{"draft": "unfinished}' + newline + json.dumps(corrected)
+    response = '{"draft": "unfinished}' + ending + newline + json.dumps(corrected)
     monkeypatch.setattr(analysis_agent, "run_completion", lambda *args, **kwargs: response)
 
     agent = analysis_agent.AnalysisAgent([], None)

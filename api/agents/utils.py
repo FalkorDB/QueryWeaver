@@ -3,6 +3,7 @@
 import json
 import logging
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List
@@ -316,58 +317,43 @@ class BaseAgent:  # pylint: disable=too-few-public-methods
         self.custom_model = custom_model
 
 
+def _json_candidates(response: str) -> Iterator[str]:
+    """Find top-level object candidates without counting braces inside strings."""
+    depth = 0
+    start_idx = 0
+    in_string = False
+    escaped = False
+
+    for i, char in enumerate(response):
+        if in_string:
+            if char in '\r\n':
+                # A backslash cannot escape a raw line break in JSON.
+                in_string = False
+                escaped = False
+                depth = 0
+            elif escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"' and depth > 0:
+            in_string = True
+        elif char == '{':
+            if depth == 0:
+                start_idx = i
+            depth += 1
+        elif char == '}' and depth > 0:
+            depth -= 1
+            if depth == 0:
+                yield response[start_idx:i+1]
+
+
 def parse_response(response: str) -> Dict[str, Any]:
-    """
-    Parse Claude's response to extract the analysis.
-    Handles cases where LLM returns multiple JSON blocks by extracting the last valid one.
-
-    Args:
-        response: Claude's response string
-
-    Returns:
-        Parsed analysis results
-    """
+    """Extract the last valid analysis object from an LLM response."""
     try:
-        # Try to find all JSON blocks (anything between { and })
-        # and parse the last valid one (LLM sometimes corrects itself)
-        # Find all potential JSON blocks
-        json_blocks = []
-        depth = 0
-        start_idx = None
-        in_string = False
-        escaped = False
-
-        for i, char in enumerate(response):
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif char == '\\':
-                    escaped = True
-                elif char == '"':
-                    in_string = False
-                elif char in '\r\n':
-                    # JSON strings cannot span lines, so drop this candidate
-                    in_string = False
-                    depth = 0
-                    start_idx = None
-                continue
-
-            if depth > 0 and char == '"':
-                in_string = True
-                continue
-
-            if char == '{':
-                if depth == 0:
-                    start_idx = i
-                depth += 1
-            elif char == '}' and depth > 0:
-                depth -= 1
-                if depth == 0 and start_idx is not None:
-                    json_blocks.append(response[start_idx:i+1])
-                    start_idx = None
-
         # Try to parse JSON blocks from last to first (prefer the corrected version)
-        for json_str in reversed(json_blocks):
+        for json_str in reversed(list(_json_candidates(response))):
             try:
                 analysis = json.loads(json_str)
                 # Validate it has required fields
