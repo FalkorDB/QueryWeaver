@@ -78,6 +78,7 @@ Anthropic
 Cohere
 LLM
 Ollama
+MLX
 OpenAI
 OpenAI's
 DockerHub

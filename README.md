@@ -553,6 +553,22 @@ Both must match your API key's provider.
 
 To change only one provider's defaults, set `<PROVIDER>_MODEL` / `<PROVIDER>_EMBEDDING_MODEL` to a bare model name (e.g. `AZURE_MODEL=my-gpt-deployment`). `COMPLETION_MODEL` / `EMBEDDING_MODEL` take precedence over these. Anthropic has no `ANTHROPIC_EMBEDDING_MODEL`; its embeddings come from `VOYAGE_API_KEY` (fixed `voyage/voyage-3`) or `EMBEDDING_MODEL`.
 
+#### Local OpenAI-compatible servers (Rapid-MLX)
+
+Any OpenAI-compatible server can be used through the OpenAI provider by pointing `OPENAI_API_BASE` at it. For example, [Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) runs models locally on Apple Silicon. Install it with `pip install rapid-mlx` (Python 3.12+) or `brew install rapid-mlx` (`--embedding-model` also needs the extra from `pip install 'rapid-mlx[embeddings]'`), then start it in its own terminal (it stays in the foreground):
+
+```bash
+rapid-mlx --no-telemetry serve mlx-community/Qwen3.5-4B-MLX-4bit \
+  --embedding-model mlx-community/embeddinggemma-300m-6bit --port 8000
+```
+
+```bash
+OPENAI_API_KEY=not-needed   # selects the OpenAI provider; not checked by the local server
+OPENAI_API_BASE=http://localhost:8000/v1
+OPENAI_MODEL=mlx-community/Qwen3.5-4B-MLX-4bit
+OPENAI_EMBEDDING_MODEL=mlx-community/embeddinggemma-300m-6bit
+```
+
 #### Docker examples with AI configuration
 
 Using OpenAI:
