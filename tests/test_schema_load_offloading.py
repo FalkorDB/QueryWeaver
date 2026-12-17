@@ -20,6 +20,16 @@ STALL = 0.3
 TICK = 0.02
 
 
+@pytest.fixture(autouse=True)
+def _no_pgoptions(monkeypatch):
+    """Keep a PGOPTIONS in the developer's shell out of the options asserted here.
+
+    A Postgres URL without options starts from it, as libpq does, so a
+    ``-c search_path=tenant`` there would end up in the expected strings.
+    """
+    monkeypatch.delenv("PGOPTIONS", raising=False)
+
+
 async def _ticks_while_consuming(agen):
     """Drain *agen*, counting event-loop ticks."""
     stop = asyncio.Event()
