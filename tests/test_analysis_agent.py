@@ -46,3 +46,22 @@ def test_analysis_recovers_after_unterminated_string(monkeypatch, separator, end
     analysis = agent.get_analysis("Return a literal", [], "")
 
     assert analysis["sql_query"] == "SELECT 2"
+
+
+@pytest.mark.parametrize("suffix", ["", "\n"])
+def test_analysis_prefers_recovered_correction_over_earlier_analysis(monkeypatch, suffix):
+    """A malformed draft between valid objects must not hide the correction."""
+    first = {
+        "is_sql_translatable": True,
+        "sql_query": "SELECT 1",
+        "ambiguities": [],
+        "missing_information": [],
+    }
+    corrected = {**first, "sql_query": "SELECT 2"}
+    response = " ".join((json.dumps(first), '{"draft": "unfinished}', json.dumps(corrected))) + suffix
+    monkeypatch.setattr(analysis_agent, "run_completion", lambda *args, **kwargs: response)
+
+    agent = analysis_agent.AnalysisAgent([], None)
+    analysis = agent.get_analysis("Return a literal", [], "")
+
+    assert analysis["sql_query"] == "SELECT 2"

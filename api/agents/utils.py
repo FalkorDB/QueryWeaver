@@ -317,8 +317,8 @@ class BaseAgent:  # pylint: disable=too-few-public-methods
         self.custom_model = custom_model
 
 
-def _json_candidates(response: str) -> Iterator[str]:
-    """Find top-level object candidates without counting braces inside strings."""
+def _json_candidates(response: str) -> Iterator[tuple[str, bool]]:
+    """Yield candidate text and whether the scanner found its closing brace."""
     depth = 0
     start_idx = 0
     in_string = False
@@ -328,6 +328,7 @@ def _json_candidates(response: str) -> Iterator[str]:
         if in_string:
             if char in '\r\n':
                 # A backslash cannot escape a raw line break in JSON.
+                yield response[start_idx:i], False
                 in_string = False
                 escaped = False
                 depth = 0
@@ -346,7 +347,10 @@ def _json_candidates(response: str) -> Iterator[str]:
         elif char == '}' and depth > 0:
             depth -= 1
             if depth == 0:
-                yield response[start_idx:i+1]
+                yield response[start_idx:i+1], True
+
+    if depth > 0:
+        yield response[start_idx:], False
 
 
 def _recover_analysis(response: str) -> Dict[str, Any] | None:
@@ -369,7 +373,13 @@ def parse_response(response: str) -> Dict[str, Any]:
     """Extract the last valid analysis object from an LLM response."""
     try:
         # Try to parse JSON blocks from last to first (prefer the corrected version)
-        for json_str in reversed(list(_json_candidates(response))):
+        for json_str, complete in reversed(list(_json_candidates(response))):
+            if not complete:
+                # An unfinished draft can hide a correction after a complete object.
+                recovered = _recover_analysis(json_str)
+                if recovered is not None:
+                    return recovered
+                continue
             try:
                 analysis = json.loads(json_str)
                 # Validate it has required fields
