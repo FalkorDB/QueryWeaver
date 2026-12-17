@@ -115,7 +115,7 @@ postgresql://user:pass@host:port/database?options=-csearch_path%3Dschema_name
 
 **Using the UI:**
 
-When connecting via the QueryWeaver UI with "Manual Entry" mode for PostgreSQL, you can specify the schema in the optional "Schema" field. Leave it empty to use the default `public` schema.
+When connecting via the QueryWeaver UI with "Manual Entry" mode for PostgreSQL, you can specify the schema in the optional "Schema" field. Leave it empty to use the connection's default search path, which is usually, but not always, `public`: a schema named after the connecting role comes first, and `PGOPTIONS` or a role or database default can change it. To use `public` and nothing else, enter `public` explicitly.
 
 ### Integration with Graph Database
 
