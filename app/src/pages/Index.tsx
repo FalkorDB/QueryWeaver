@@ -1,8 +1,8 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarImage, AvatarFallback } from "@/components/ui/avatar";
-import { Trash2, Star, RefreshCw, PanelLeft } from "lucide-react";
+import { Trash2, Star, RefreshCw, PanelLeft, X } from "lucide-react";
 import Sidebar from "@/components/layout/Sidebar";
 import ChatInterface from "@/components/chat/ChatInterface";
 import LoginModal from "@/components/modals/LoginModal";
@@ -13,6 +13,7 @@ import SchemaViewer from "@/components/schema";
 import LoadingSpinner from "@/components/ui/loading-spinner";
 import { useAuth } from "@/contexts/AuthContext";
 import { useDatabase } from "@/contexts/DatabaseContext";
+import { useQueryHighlight } from "@/contexts/QueryHighlightContext";
 import { DatabaseService } from "@/services/database";
 import { useToast } from "@/components/ui/use-toast";
 import { csrfHeaders } from "@/lib/csrf";
@@ -25,8 +26,9 @@ import {
 } from "@/components/ui/dropdown-menu";
 
 const Index = () => {
-  const { isAuthenticated, isLoading: authLoading, logout, user } = useAuth();
+  const { isAuthenticated, isUnavailable, isLoading: authLoading, logout, user } = useAuth();
   const { selectedGraph, graphs, selectGraph, uploadSchema } = useDatabase();
+  const { selectedQueryId, clearQueryHighlight } = useQueryHighlight();
   const { toast } = useToast();
   const [showDatabaseModal, setShowDatabaseModal] = useState(false);
   const [showLoginModal, setShowLoginModal] = useState(false);
@@ -58,6 +60,9 @@ const Index = () => {
   const [schemaViewerWidth, setSchemaViewerWidth] = useState(() =>
     typeof window !== "undefined" ? Math.floor(window.innerWidth * 0.4) : 0,
   );
+  // The panel reports drags so this wrapper can stop animating; otherwise it
+  // eases toward each mousemove and trails the handle.
+  const [isSchemaResizing, setIsSchemaResizing] = useState(false);
   const [githubStars, setGithubStars] = useState<string>('-');
   const [databaseToDelete, setDatabaseToDelete] = useState<{ id: string; name: string; isDemo: boolean } | null>(null);
   const [windowWidth, setWindowWidth] = useState(typeof window !== 'undefined' ? window.innerWidth : 1024);
@@ -131,18 +136,37 @@ const Index = () => {
 
   // No need to fetch rules - we just pass the toggle state to backend
 
+  // Reveal the schema panel when a SQL query is selected in the chat, but only
+  // when a database is connected — otherwise the panel has nothing to render.
+  useEffect(() => {
+    if (selectedQueryId && selectedGraph) {
+      setShowSchemaViewer(true);
+    }
+  }, [selectedQueryId, selectedGraph]);
+
+  // Closing the panel also drops the highlight, so the chat toggle does not stay
+  // marked as active while nothing is highlighted.
+  const closeSchemaViewer = useCallback(() => {
+    setShowSchemaViewer(false);
+    clearQueryHighlight();
+  }, [clearQueryHighlight]);
+
   // Show login modal when not authenticated after loading completes
   useEffect(() => {
     // Only auto-open the login modal once per user/session to avoid locking
     // the SPA when the backend is down or in demo mode. Allow users to
     // dismiss it and remember that choice in sessionStorage.
-    if (!authLoading && !isAuthenticated) {
+    //
+    // isUnavailable means the backend could not check, not that the user is
+    // logged out: prompting for a login here would throw away a session that
+    // is still perfectly valid.
+    if (!authLoading && !isAuthenticated && !isUnavailable) {
       const dismissed = sessionStorage.getItem('loginModalDismissed');
       if (!dismissed) {
         setShowLoginModal(true);
       }
     }
-  }, [authLoading, isAuthenticated]);
+  }, [authLoading, isAuthenticated, isUnavailable]);
 
   const handleConnectDatabase = () => {
     if (isRefreshingSchema || isChatProcessing) return;
@@ -344,22 +368,29 @@ const Index = () => {
       
       {/* Left Sidebar */}
       <Sidebar 
-        onSchemaClick={() => { if (!isRefreshingSchema) setShowSchemaViewer(!showSchemaViewer); }}
+        onSchemaClick={() => {
+          if (isRefreshingSchema) return;
+          if (showSchemaViewer) closeSchemaViewer();
+          else setShowSchemaViewer(true);
+        }}
         isSchemaOpen={showSchemaViewer}
         isCollapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
       />
-      
+
       {/* Schema Viewer */}
       <SchemaViewer 
         isOpen={showSchemaViewer}
-        onClose={() => setShowSchemaViewer(false)}
+        onClose={closeSchemaViewer}
         onWidthChange={setSchemaViewerWidth}
+        onResizingChange={setIsSchemaResizing}
         sidebarWidth={sidebarWidth}
       />
       
       {/* Main Content */}
-      <div className="flex flex-1 flex-col transition-all duration-300" style={getMainContentStyles()}>
+      <div
+        className={`flex flex-1 flex-col ${isSchemaResizing ? '' : 'transition-all duration-300'}`}
+        style={getMainContentStyles()}
+      >
         {/* Header */}
         <header className="border-b border-border">
           {/* Desktop Header */}
@@ -451,15 +482,18 @@ const Index = () => {
             {/* Row 1: Hamburger (if collapsed) + Logo + User */}
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                {sidebarCollapsed && (
-                  <button
-                    onClick={() => setSidebarCollapsed(false)}
-                    className="flex h-8 w-8 items-center justify-center rounded-lg bg-purple-600 text-white hover:bg-purple-700 transition-all"
-                    data-testid="sidebar-toggle"
-                  >
-                    <PanelLeft className="h-5 w-5" />
-                  </button>
-                )}
+                {/* Single toggle for the mobile sidebar. It stays mounted in
+                    both states and swaps its icon, so closing the sidebar no
+                    longer leaves an identical-looking icon behind (issue #238). */}
+                <button
+                  onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+                  aria-expanded={!sidebarCollapsed}
+                  aria-label={sidebarCollapsed ? 'Open menu' : 'Close menu'}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-purple-600 text-white hover:bg-purple-700 transition-all"
+                  data-testid="sidebar-toggle"
+                >
+                  {sidebarCollapsed ? <PanelLeft className="h-5 w-5" /> : <X className="h-5 w-5" />}
+                </button>
                 <img src="/icons/queryweaver.svg" alt="QueryWeaver" className="h-8" data-testid="logo" />
               </div>
               <div className="flex items-center gap-2">

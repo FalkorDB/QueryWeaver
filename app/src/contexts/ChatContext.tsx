@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState, useRef, useCallback, useEff
 import { useDatabase } from '@/contexts/DatabaseContext';
 import type { ConversationMessage } from '@/types/api';
 
-interface ChatMessageData {
+export interface ChatMessageData {
   id: string;
   type: 'user' | 'ai' | 'ai-steps' | 'sql-query' | 'query-result' | 'confirmation';
   content: string;
@@ -24,6 +24,7 @@ interface ChatMessageData {
     message: string;
     chatHistory: string[];
   };
+  isError?: boolean; // Error text is shown verbatim, not as markdown
   timestamp: Date;
 }
 

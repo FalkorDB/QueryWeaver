@@ -6,6 +6,7 @@ This script provides basic tests for the PostgreSQL loader functionality.
 """
 
 import asyncio
+import os
 import unittest
 from unittest.mock import Mock, patch
 
@@ -152,6 +153,84 @@ class TestPostgreSQLLoader(unittest.TestCase):
 
 class TestParseSchemaFromUrl(unittest.TestCase):
     """Test cases for parse_schema_from_url helper method"""
+
+    def setUp(self):
+        # A URL without options falls back to PGOPTIONS, as libpq does; keep a
+        # value in the developer's shell out of these expectations.
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("PGOPTIONS", None)
+
+    def test_pgoptions_search_path_applies_when_the_url_names_no_options(self):
+        """Index the schema queries will resolve in, not 'public' regardless.
+
+        Connections start from PGOPTIONS when the URL names no options, so an
+        unqualified table name in a query resolves in its search_path. Indexing
+        'public' instead would describe other tables than the ones queried.
+        """
+        os.environ["PGOPTIONS"] = "-c role=app_reader -c search_path=tenant,public"
+        url = "postgresql://user:pass@localhost:5432/mydb"
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant')
+
+    def test_url_options_replace_pgoptions(self):
+        """URL options win over PGOPTIONS, as they do for the connection."""
+        os.environ["PGOPTIONS"] = "-c search_path=tenant"
+        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3Dsales"
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'sales')
+
+    def test_a_percent_in_a_pgoptions_schema_name_is_kept(self):
+        """PGOPTIONS is a raw libpq string, never URL-encoded.
+
+        Decoding it would index "tenantA" while the connection uses "tenant%41".
+        """
+        os.environ["PGOPTIONS"] = '-c search_path="tenant%41"'
+        url = "postgresql://user:pass@localhost:5432/mydb"
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant%41')
+
+    def test_a_percent_in_a_url_schema_name_is_decoded_once(self):
+        """A URL encodes "%" as "%25"; one decode gives the name back.
+
+        Decoding twice turned "tenant%2541" into "tenantA" rather than the
+        "tenant%41" the connection gets from libpq.
+        """
+        url = "postgresql://user:pass@localhost:5432/mydb?options=-csearch_path%3Dtenant%2541"
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant%41')
+
+    def test_the_long_form_search_path_is_understood(self):
+        """PostgreSQL also takes --search_path=x and --search-path=x.
+
+        Missing it indexed 'public' while the connection resolved names in the
+        schema the long form named.
+        """
+        for pgoptions in ("--search_path=tenant", "--search-path=tenant", "-c search-path=tenant"):
+            with self.subTest(pgoptions=pgoptions):
+                os.environ["PGOPTIONS"] = pgoptions
+                url = "postgresql://user:pass@localhost:5432/mydb"
+                self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant')
+        os.environ.pop("PGOPTIONS")
+        url = "postgresql://user:pass@localhost:5432/mydb?options=--search_path%3Dsales"
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'sales')
+
+    def test_the_last_search_path_directive_wins(self):
+        """The server applies the last of repeated directives, so index that."""
+        os.environ["PGOPTIONS"] = "-c search_path=public -c search_path=tenant"
+        url = "postgresql://user:pass@localhost:5432/mydb"
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'tenant')
+
+    def test_a_repeated_options_parameter_uses_the_last(self):
+        """libpq keeps the last ``options`` in a URL, and so does the schema."""
+        url = (
+            "postgresql://user:pass@localhost:5432/mydb"
+            "?options=-csearch_path%3Dpublic&options=-csearch_path%3Dsales"
+        )
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'sales')
+
+    def test_an_empty_options_value_clears_pgoptions(self):
+        """An explicit empty ?options= opts out of PGOPTIONS, as in libpq."""
+        os.environ["PGOPTIONS"] = "-c search_path=tenant"
+        url = "postgresql://user:pass@localhost:5432/mydb?options="
+        self.assertEqual(PostgresLoader.parse_schema_from_url(url), 'public')
 
     def test_no_options_returns_public(self):
         """Test that URL without options parameter returns 'public'"""

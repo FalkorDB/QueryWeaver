@@ -36,7 +36,7 @@ echo "🔍 Checking for FalkorDB..."
 if command -v docker &> /dev/null; then
     if ! docker ps | grep -q falkordb; then
         echo "⚠️  FalkorDB not detected. Starting FalkorDB container..."
-        docker run -d --name falkordb-test -p 6379:6379 falkordb/falkordb:latest
+        docker run -d --name falkordb-test -p 6379:6379 "falkordb/falkordb:${FALKORDB_TAG:-latest}"
         echo "✅ FalkorDB started"
         sleep 5
     else

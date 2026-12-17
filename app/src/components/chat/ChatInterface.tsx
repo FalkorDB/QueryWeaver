@@ -4,7 +4,8 @@ import { useToast } from "@/components/ui/use-toast";
 import { useDatabase } from "@/contexts/DatabaseContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { useSettings } from "@/contexts/SettingsContext";
-import { useChat } from "@/contexts/ChatContext";
+import { useChat, type ChatMessageData } from "@/contexts/ChatContext";
+import { useQueryHighlight } from "@/contexts/QueryHighlightContext";
 import LoadingSpinner from "@/components/ui/loading-spinner";
 import { Skeleton } from "@/components/ui/skeleton";
 import ChatMessage from "./ChatMessage";
@@ -13,31 +14,6 @@ import SuggestionCards from "../SuggestionCards";
 import { ChatService } from "@/services/chat";
 import type { ConfirmRequest } from "@/types/api";
 import { getVendorPrefix } from "@/utils/vendorConfig";
-
-interface ChatMessageData {
-  id: string;
-  type: 'user' | 'ai' | 'ai-steps' | 'sql-query' | 'query-result' | 'confirmation';
-  content: string;
-  steps?: Array<{
-    icon: 'search' | 'database' | 'code' | 'message';
-    text: string;
-  }>;
-  queryData?: any[]; // For table data
-  analysisInfo?: {
-    confidence?: number;
-    missing?: string;
-    ambiguities?: string;
-    explanation?: string;
-    isValid?: boolean;
-  };
-  confirmationData?: {
-    sqlQuery: string;
-    operationType: string;
-    message: string;
-    chatHistory: string[];
-  };
-  timestamp: Date;
-}
 
 export interface ChatInterfaceProps {
   className?: string;
@@ -58,6 +34,7 @@ const ChatInterface = ({
   const { selectedGraph } = useDatabase();
   const { vendor, apiKey, modelName, isApiKeyValid } = useSettings();
   const { messages, setMessages, conversationHistory, isProcessing, setIsProcessing } = useChat();
+  const { selectedQueryId, toggleQueryHighlight } = useQueryHighlight();
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const chatContainerRef = useRef<HTMLDivElement>(null);
 
@@ -141,6 +118,7 @@ const ChatInterface = ({
     try {
       // No need for a steps accumulator message - we'll add each step as a separate AI message
       let finalContent = "";
+      let finalIsError = false;
       let sqlQuery = "";
       let queryResults: any[] | null = null;
       let analysisInfo: {
@@ -196,10 +174,12 @@ const ChatInterface = ({
           // AI-generated response - this is what we show to the user
           const responseContent = (message.message || message.content || '').trim();
           finalContent = responseContent;
+          finalIsError = false;
         } else if (message.type === 'followup_questions') {
           // Follow-up questions when query is unclear or off-topic
           const followupContent = (message.message || message.content || '').trim();
           finalContent = followupContent;
+          finalIsError = false;
         } else if (message.type === 'error') {
           // Handle error. Backend error events carry the text in `message`;
           // some client-side errors use `content`. Fall back across both.
@@ -210,6 +190,7 @@ const ChatInterface = ({
             variant: "destructive",
           });
           finalContent = `Error: ${errorContent}`;
+          finalIsError = true;
         } else if (message.type === 'confirmation' || message.type === 'destructive_confirmation') {
           // Handle destructive operation confirmation - add inline confirmation message
           const confirmationMessage: ChatMessageData = {
@@ -236,12 +217,23 @@ const ChatInterface = ({
         setTimeout(() => scrollToBottom(), 50);
       }
 
-      // Add SQL query message with analysis info (even if SQL is empty)
-      if (sqlQuery !== undefined || Object.keys(analysisInfo).length > 0) {
+      // Render the SQL card only when there is genuinely something to show.
+      // Two traps here, both of which produced the empty "Query Analysis"
+      // card seen in the 2026-07-29 incident:
+      //   - sqlQuery is initialized to "" and never undefined, so the original
+      //     `sqlQuery !== undefined` guard was always true.
+      //   - analysisInfo is built with all five keys defined unconditionally,
+      //     so counting keys is always > 0 once any sql_query event arrives,
+      //     even when every value is undefined.
+      const trimmedSqlQuery = sqlQuery.trim();
+      const hasAnalysisInfo = Object.values(analysisInfo).some(
+        value => value !== undefined && value !== null && value !== ''
+      );
+      if (trimmedSqlQuery || hasAnalysisInfo) {
         const sqlMessage: ChatMessageData = {
           id: (Date.now() + 2).toString(),
           type: "sql-query",
-          content: sqlQuery,
+          content: trimmedSqlQuery,
           analysisInfo: analysisInfo,
           timestamp: new Date(),
         };
@@ -266,6 +258,7 @@ const ChatInterface = ({
           id: (Date.now() + 4).toString(),
           type: "ai",
           content: finalContent,
+          isError: finalIsError,
           timestamp: new Date(),
         };
         
@@ -285,6 +278,7 @@ const ChatInterface = ({
         id: (Date.now() + 2).toString(),
         type: "ai",
         content: `Failed to process query: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        isError: true,
         timestamp: new Date(),
       };
       
@@ -329,6 +323,7 @@ const ChatInterface = ({
 
     try {
       let finalContent = "";
+      let finalIsError = false;
       let queryResults: any[] | null = null;
 
       // Build confirm request with custom credentials if available
@@ -370,6 +365,7 @@ const ChatInterface = ({
           // AI-generated response
           const responseContent = (message.message || message.content || '').trim();
           finalContent = responseContent;
+          finalIsError = false;
         } else if (message.type === 'error') {
           // Handle error - backend sends 'message' field, not 'content'
           let errorMsg = message.message || message.content || 'Unknown error occurred';
@@ -405,6 +401,7 @@ const ChatInterface = ({
             variant: "destructive",
           });
           finalContent = `${errorMsg}`;
+          finalIsError = true;
         } else if (message.type === 'schema_refresh') {
           // Schema refresh notification
           const refreshContent = message.message || message.content || '';
@@ -438,6 +435,7 @@ const ChatInterface = ({
           id: (Date.now() + 4).toString(),
           type: "ai",
           content: finalContent,
+          isError: finalIsError,
           timestamp: new Date(),
         };
         setMessages(prev => [...prev, finalResponse]);
@@ -455,6 +453,7 @@ const ChatInterface = ({
         id: (Date.now() + 2).toString(),
         type: "ai",
         content: `Failed to execute operation: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        isError: true,
         timestamp: new Date(),
       };
 
@@ -509,7 +508,10 @@ const ChatInterface = ({
               queryData={msg.queryData}
               analysisInfo={msg.analysisInfo}
               confirmationData={msg.confirmationData}
+              isError={msg.isError}
               user={user}
+              isQueryHighlighted={msg.type === 'sql-query' && selectedQueryId === msg.id}
+              onToggleQueryHighlight={msg.type === 'sql-query' ? () => toggleQueryHighlight(msg.id, msg.content) : undefined}
               onConfirm={msg.type === 'confirmation' ? () => handleConfirmDestructive(msg.id) : undefined}
               onCancel={msg.type === 'confirmation' ? () => handleCancelDestructive(msg.id) : undefined}
             />

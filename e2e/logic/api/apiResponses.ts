@@ -7,12 +7,17 @@ export interface User {
   email: string;
   name: string;
   picture: string;
-  provider: 'google' | 'github' | 'email';
+  provider: 'google' | 'github' | 'email' | 'api';
 }
 
 export interface AuthStatusResponse {
   authenticated: boolean;
   user?: User;
+  providers?: {
+    email_auth_enabled: boolean;
+    google_auth_enabled: boolean;
+    github_auth_enabled: boolean;
+  };
 }
 
 export interface LoginResponse {
@@ -20,8 +25,12 @@ export interface LoginResponse {
   error?: string;
 }
 
+/** Signup creates nothing: it mails a code and reports that it is waiting. */
 export interface SignupResponse {
   success: boolean;
+  pending?: boolean;
+  email?: string;
+  message?: string;
   error?: string;
 }
 
