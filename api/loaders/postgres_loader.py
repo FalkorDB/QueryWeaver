@@ -68,13 +68,39 @@ def _effective_options(db_url: str) -> str:
 # pg_catalog and pg_temp; the filter also drops them when they are listed
 # explicitly, along with information_schema, since their tables are the
 # server's, not the user's. No user schema can start with ``pg_``.
+#
+# Introspection keeps the session's search path, so the metadata SQL itself
+# would resolve names through it too -- and a path may list a user schema
+# before pg_catalog. Every catalog relation, function and type in these queries
+# is therefore written ``pg_catalog.``-qualified: a user table called
+# ``pg_class``, or a function called ``to_regclass`` in such a schema, must not
+# stand in for the server's own. Only the user's table names are left to the
+# search path, which is the point.
 _SESSION_SCHEMAS_SQL = """
-    SELECT path.nspname::text
-    FROM unnest(current_schemas(false)) WITH ORDINALITY AS path(nspname, position)
-    WHERE left(path.nspname::text, 3) <> 'pg_'
-    AND path.nspname::text <> 'information_schema'
+    SELECT path.nspname::pg_catalog.text
+    FROM pg_catalog.unnest(pg_catalog.current_schemas(false))
+        WITH ORDINALITY AS path(nspname, position)
+    WHERE pg_catalog.left(path.nspname::pg_catalog.text, 3) <> 'pg_'
+    AND path.nspname::pg_catalog.text <> 'information_schema'
     ORDER BY path.position;
 """
+
+
+def _resolves_to_itself(schema_col: str, table_col: str) -> str:
+    """SQL that holds when the bare name in *table_col* reaches that very table.
+
+    ``to_regclass`` of the bare name resolves it through the session's search
+    path, as the server does for the table names in a query; of the qualified
+    name, it finds the table itself. Equal means no earlier schema on the path
+    shadows it. *schema_col* and *table_col* are column references of the
+    calling query, never values.
+    """
+    name = f"pg_catalog.quote_ident({table_col}::pg_catalog.text)"
+    schema = f"pg_catalog.quote_ident({schema_col}::pg_catalog.text)"
+    return (
+        f"pg_catalog.to_regclass({name})"
+        f" = pg_catalog.to_regclass(pg_catalog.concat({schema}, '.', {name}))"
+    )
 
 
 class PostgreSQLQueryError(Exception):
@@ -117,7 +143,9 @@ class PostgresLoader(BaseLoader):
     ) -> List[Any]:
         """
         Execute query to get random sample values for a column.
-        PostgreSQL implementation using ORDER BY RANDOM() for random sampling.
+        PostgreSQL implementation using ORDER BY random() for random sampling.
+        The table name is left to the session's search path, which reaches the
+        indexed table (see ``extract_tables_info``); ``random`` is not.
         """
         query = sql.SQL("""
             SELECT {col}
@@ -126,7 +154,7 @@ class PostgresLoader(BaseLoader):
                 FROM {table}
                 WHERE {col} IS NOT NULL
             ) AS distinct_vals
-            ORDER BY RANDOM()
+            ORDER BY pg_catalog.random()
             LIMIT %s;
         """).format(
             col=sql.Identifier(col_name),
@@ -379,21 +407,21 @@ class PostgresLoader(BaseLoader):
         # Get the tables in the specified schema that an unqualified name
         # resolves to: to_regclass resolves through the session's search path,
         # as the server will for a query's table names.
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT table_name, table_comment
             FROM information_schema.tables t
             LEFT JOIN (
                 SELECT schemaname, tablename, description as table_comment
-                FROM pg_tables pt
-                JOIN pg_class pc ON pc.relname = pt.tablename
-                JOIN pg_namespace pn ON pn.oid = pc.relnamespace AND pn.nspname = pt.schemaname
-                JOIN pg_description pd ON pd.objoid = pc.oid AND pd.objsubid = 0
+                FROM pg_catalog.pg_tables pt
+                JOIN pg_catalog.pg_class pc ON pc.relname = pt.tablename
+                JOIN pg_catalog.pg_namespace pn
+                    ON pn.oid = pc.relnamespace AND pn.nspname = pt.schemaname
+                JOIN pg_catalog.pg_description pd ON pd.objoid = pc.oid AND pd.objsubid = 0
                 WHERE pt.schemaname = %s
             ) tc ON tc.tablename = t.table_name
             WHERE t.table_schema = %s
             AND t.table_type = 'BASE TABLE'
-            AND to_regclass(quote_ident(t.table_name::text))
-                = to_regclass(quote_ident(t.table_schema::text) || '.' || quote_ident(t.table_name::text))
+            AND {_resolves_to_itself("t.table_schema", "t.table_name")}
             ORDER BY t.table_name;
         """, (schema, schema))
 
@@ -469,10 +497,13 @@ class PostgresLoader(BaseLoader):
                 AND tc.table_schema = %s
                 AND tc.constraint_type = 'FOREIGN KEY'
             ) fk ON fk.column_name = c.column_name
-            LEFT JOIN pg_namespace pn ON pn.nspname = c.table_schema
-            LEFT JOIN pg_class pc ON pc.relname = c.table_name AND pc.relnamespace = pn.oid
-            LEFT JOIN pg_attribute pa ON pa.attrelid = pc.oid AND pa.attname = c.column_name
-            LEFT JOIN pg_description pgd ON pgd.objoid = pc.oid AND pgd.objsubid = pa.attnum
+            LEFT JOIN pg_catalog.pg_namespace pn ON pn.nspname = c.table_schema
+            LEFT JOIN pg_catalog.pg_class pc
+                ON pc.relname = c.table_name AND pc.relnamespace = pn.oid
+            LEFT JOIN pg_catalog.pg_attribute pa
+                ON pa.attrelid = pc.oid AND pa.attname = c.column_name
+            LEFT JOIN pg_catalog.pg_description pgd
+                ON pgd.objoid = pc.oid AND pgd.objsubid = pa.attnum
             WHERE c.table_name = %s
             AND c.table_schema = %s
             ORDER BY c.ordinal_position;
@@ -534,7 +565,7 @@ class PostgresLoader(BaseLoader):
         Returns:
             List of foreign key dictionaries
         """
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT
                 tc.constraint_name,
                 kcu.column_name,
@@ -550,8 +581,7 @@ class PostgresLoader(BaseLoader):
             WHERE tc.constraint_type = 'FOREIGN KEY'
             AND tc.table_name = %s
             AND tc.table_schema = %s
-            AND to_regclass(quote_ident(ccu.table_name::text))
-                = to_regclass(quote_ident(ccu.table_schema::text) || '.' || quote_ident(ccu.table_name::text));
+            AND {_resolves_to_itself("ccu.table_schema", "ccu.table_name")};
         """, (table_name, schema))
 
         foreign_keys = []
@@ -580,7 +610,7 @@ class PostgresLoader(BaseLoader):
         Returns:
             Dict containing relationship information
         """
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT
                 tc.table_name,
                 tc.constraint_name,
@@ -596,10 +626,8 @@ class PostgresLoader(BaseLoader):
                 AND ccu.table_schema = tc.table_schema
             WHERE tc.constraint_type = 'FOREIGN KEY'
             AND tc.table_schema = %s
-            AND to_regclass(quote_ident(tc.table_name::text))
-                = to_regclass(quote_ident(tc.table_schema::text) || '.' || quote_ident(tc.table_name::text))
-            AND to_regclass(quote_ident(ccu.table_name::text))
-                = to_regclass(quote_ident(ccu.table_schema::text) || '.' || quote_ident(ccu.table_name::text))
+            AND {_resolves_to_itself("tc.table_schema", "tc.table_name")}
+            AND {_resolves_to_itself("ccu.table_schema", "ccu.table_name")}
             ORDER BY tc.table_name, tc.constraint_name;
         """, (schema,))
 

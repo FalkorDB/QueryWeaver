@@ -33,8 +33,10 @@ pytestmark = [
 ]
 
 # The role's own schema (what "$user" resolves to), a tenant schema, one whose
-# name needs quoting and escaping, one whose view shadows a public table, and a
-# decoy that only ever appears inside another option's value.
+# name needs quoting and escaping, one whose view shadows a public table, a
+# decoy that only ever appears inside another option's value, and a schema of
+# lookalikes of the catalog relations, functions and types schema loading uses:
+# tables without the catalog's columns, functions that fail when called.
 # Same-named tables carry a column naming their schema, so it is visible which
 # one a query reached. The role owns all of it: information_schema shows a
 # table's foreign keys only to its owner.
@@ -44,6 +46,7 @@ FIXTURE = f"""
     CREATE SCHEMA "my tenant" AUTHORIZATION {ROLE};
     CREATE SCHEMA viewer AUTHORIZATION {ROLE};
     CREATE SCHEMA decoy AUTHORIZATION {ROLE};
+    CREATE SCHEMA lookalike AUTHORIZATION {ROLE};
     GRANT CREATE ON SCHEMA public TO {ROLE};
     SET ROLE {ROLE};
 
@@ -65,6 +68,32 @@ FIXTURE = f"""
     INSERT INTO tenant.orders VALUES (1, 'tenant');
     INSERT INTO "my tenant".accounts VALUES (1, 'my tenant');
     INSERT INTO decoy.orders VALUES (1, 'decoy');
+
+    CREATE TABLE lookalike.pg_class (id int PRIMARY KEY, relname text);
+    CREATE TABLE lookalike.pg_namespace (id int PRIMARY KEY, nspname text);
+    CREATE TABLE lookalike.pg_attribute (id int PRIMARY KEY, attname text);
+    CREATE TABLE lookalike.pg_description (id int PRIMARY KEY, description text);
+    CREATE TABLE lookalike.pg_tables (id int PRIMARY KEY, tablename text);
+    INSERT INTO lookalike.pg_class VALUES (1, 'lookalike');
+    INSERT INTO lookalike.pg_namespace VALUES (1, 'lookalike');
+    INSERT INTO lookalike.pg_attribute VALUES (1, 'lookalike');
+    INSERT INTO lookalike.pg_description VALUES (1, 'lookalike');
+    INSERT INTO lookalike.pg_tables VALUES (1, 'lookalike');
+    CREATE FUNCTION lookalike.unnest(anyarray) RETURNS SETOF anyelement
+        LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lookalike.unnest called'; END $$;
+    CREATE FUNCTION lookalike.current_schemas(boolean) RETURNS name[]
+        LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lookalike.current_schemas called'; END $$;
+    CREATE FUNCTION lookalike."left"(text, integer) RETURNS text
+        LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lookalike.left called'; END $$;
+    CREATE FUNCTION lookalike.quote_ident(text) RETURNS text
+        LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lookalike.quote_ident called'; END $$;
+    CREATE FUNCTION lookalike.to_regclass(text) RETURNS regclass
+        LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lookalike.to_regclass called'; END $$;
+    CREATE FUNCTION lookalike.concat(text, text, text) RETURNS text
+        LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lookalike.concat called'; END $$;
+    CREATE FUNCTION lookalike.random() RETURNS double precision
+        LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lookalike.random called'; END $$;
+    CREATE DOMAIN lookalike.text AS integer;
     RESET ROLE;
 """
 
@@ -248,6 +277,30 @@ def test_a_view_shadows_a_later_table(reader_url):
         "reviews": {"id", "product_id"},
     }
     assert keys == {("line_items", "orders")}
+
+
+def test_lookalikes_ahead_of_pg_catalog_do_not_stand_in_for_it(reader_url):
+    """``lookalike,pg_catalog,public``: the catalog is read, the lookalikes are indexed.
+
+    Schema loading keeps the session's search path, so its own metadata SQL
+    must not resolve through it: a user table called ``pg_class`` there broke
+    loading, and a function called ``to_regclass`` could have answered for the
+    server. With every catalog name qualified, the lookalike tables are just
+    user tables an unqualified query on this connection reaches -- so they are
+    indexed, as themselves -- and none of the lookalike functions is called.
+    """
+    tables, keys = _load(f"{reader_url}?options=-c%20search_path%3Dlookalike,pg_catalog,public")
+
+    assert tables == {
+        "pg_class": {"id", "relname"},
+        "pg_namespace": {"id", "nspname"},
+        "pg_attribute": {"id", "attname"},
+        "pg_description": {"id", "description"},
+        "pg_tables": {"id", "tablename"},
+        "orders": {"id", "in_public"},
+        **PUBLIC,
+    }
+    assert keys == {("line_items", "orders"), ("reviews", "products")}
 
 
 @pytest.mark.parametrize("search_path", ["no_such_schema", ""])
