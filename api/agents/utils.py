@@ -349,6 +349,22 @@ def _json_candidates(response: str) -> Iterator[str]:
                 yield response[start_idx:i+1]
 
 
+def _recover_analysis(response: str) -> Dict[str, Any] | None:
+    """Try later object starts when no complete candidate could be parsed."""
+    decoder = json.JSONDecoder()
+    start = response.rfind("{")
+    while start != -1:
+        try:
+            analysis, _ = decoder.raw_decode(response, start)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if "is_sql_translatable" in analysis and "sql_query" in analysis:
+                return analysis
+        start = response.rfind("{", 0, start)
+    return None
+
+
 def parse_response(response: str) -> Dict[str, Any]:
     """Extract the last valid analysis object from an LLM response."""
     try:
@@ -369,6 +385,9 @@ def parse_response(response: str) -> Dict[str, Any]:
         analysis = json.loads(json_str)
         return analysis
     except (json.JSONDecodeError, ValueError) as e:
+        recovered = _recover_analysis(response)
+        if recovered is not None:
+            return recovered
         # Fallback if JSON parsing fails
         return {
             "is_sql_translatable": False,

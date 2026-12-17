@@ -29,17 +29,17 @@ def test_analysis_uses_last_valid_sql(monkeypatch, literal):
     assert analysis["sql_query"] == corrected_sql
 
 
-@pytest.mark.parametrize("newline", ["\n", "\r"])
+@pytest.mark.parametrize("separator", ["\n", "\r", " "])
 @pytest.mark.parametrize("ending", ["", "\\"])
-def test_analysis_recovers_after_unterminated_string(monkeypatch, newline, ending):
-    """An unfinished earlier candidate must not swallow the object on the next line."""
+def test_analysis_recovers_after_unterminated_string(monkeypatch, separator, ending):
+    """An unfinished draft must not swallow the next valid analysis object."""
     corrected = {
         "is_sql_translatable": True,
         "sql_query": "SELECT 2",
         "ambiguities": [],
         "missing_information": [],
     }
-    response = '{"draft": "unfinished}' + ending + newline + json.dumps(corrected)
+    response = '{"draft": "unfinished}' + ending + separator + json.dumps(corrected)
     monkeypatch.setattr(analysis_agent, "run_completion", lambda *args, **kwargs: response)
 
     agent = analysis_agent.AnalysisAgent([], None)
