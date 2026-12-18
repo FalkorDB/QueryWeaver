@@ -353,8 +353,8 @@ def _json_candidates(response: str) -> Iterator[tuple[str, bool]]:
         yield response[start_idx:], False
 
 
-def _recover_analysis(response: str) -> Dict[str, Any] | None:
-    """Try later object starts when no complete candidate could be parsed."""
+def _recover_analysis(response: str, required_fields: tuple[str, ...]) -> Dict[str, Any] | None:
+    """Try later object starts that satisfy the caller's required fields."""
     decoder = json.JSONDecoder()
     start = response.rfind("{")
     while start != -1:
@@ -363,20 +363,23 @@ def _recover_analysis(response: str) -> Dict[str, Any] | None:
         except (ValueError, RecursionError):
             pass
         else:
-            if "is_sql_translatable" in analysis and "sql_query" in analysis:
+            if isinstance(analysis, dict) and all(field in analysis for field in required_fields):
                 return analysis
         start = response.rfind("{", 0, start)
     return None
 
 
-def parse_response(response: str) -> Dict[str, Any]:
+def parse_response(
+    response: str,
+    required_fields: tuple[str, ...] = ("is_sql_translatable", "sql_query"),
+) -> Dict[str, Any]:
     """Extract the last valid analysis object from an LLM response."""
     try:
         # Try to parse JSON blocks from last to first (prefer the corrected version)
         for json_str, complete in reversed(list(_json_candidates(response))):
             if not complete:
                 # An unfinished draft can hide a correction after a complete object.
-                recovered = _recover_analysis(json_str)
+                recovered = _recover_analysis(json_str, required_fields)
                 if recovered is not None:
                     return recovered
                 continue
@@ -395,7 +398,7 @@ def parse_response(response: str) -> Dict[str, Any]:
         analysis = json.loads(json_str)
         return analysis
     except (json.JSONDecodeError, ValueError) as e:
-        recovered = _recover_analysis(response)
+        recovered = _recover_analysis(response, required_fields)
         if recovered is not None:
             return recovered
         # Fallback if JSON parsing fails

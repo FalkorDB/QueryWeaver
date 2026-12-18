@@ -41,7 +41,15 @@ class AnalysisAgent(BaseAgent):
             self.messages, self.custom_model, self.custom_api_key,
             label="analysis", temperature=0,
         )
-        analysis = parse_response(response)
+        analysis = parse_response(
+            response,
+            required_fields=(
+                "is_sql_translatable",
+                "sql_query",
+                "ambiguities",
+                "missing_information",
+            ),
+        )
         if isinstance(analysis["ambiguities"], list):
             analysis["ambiguities"] = [
                 item.replace("-", " ") for item in analysis["ambiguities"]

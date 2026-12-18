@@ -65,3 +65,23 @@ def test_analysis_prefers_recovered_correction_over_earlier_analysis(monkeypatch
     analysis = agent.get_analysis("Return a literal", [], "")
 
     assert analysis["sql_query"] == "SELECT 2"
+
+
+def test_analysis_ignores_incomplete_nested_draft(monkeypatch):
+    """A nested partial analysis must not replace a complete analysis."""
+    first = {
+        "is_sql_translatable": True,
+        "sql_query": "SELECT 1",
+        "ambiguities": [],
+        "missing_information": [],
+    }
+    response = (
+        json.dumps(first)
+        + '\n{"draft": {"is_sql_translatable": true, "sql_query": "SELECT 2"}'
+    )
+    monkeypatch.setattr(analysis_agent, "run_completion", lambda *args, **kwargs: response)
+
+    agent = analysis_agent.AnalysisAgent([], None)
+    analysis = agent.get_analysis("Return a literal", [], "")
+
+    assert analysis["sql_query"] == "SELECT 1"
