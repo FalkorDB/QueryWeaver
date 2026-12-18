@@ -75,6 +75,23 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+      # For tests/test_postgres_search_path.py, which checks schema loading
+      # against how a real server resolves a search path. It is skipped when
+      # TEST_POSTGRES_URL is unset, so this service is what makes it run.
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: testdb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
@@ -112,6 +129,8 @@ jobs:
         echo "FASTAPI_DEBUG=False" >> .env
 
     - name: Run unit tests
+      env:
+        TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/testdb
       run: |
         uv run python -m pytest tests/ -k "not e2e and not test_sdk" --verbose
 

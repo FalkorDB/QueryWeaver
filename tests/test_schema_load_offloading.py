@@ -20,6 +20,16 @@ STALL = 0.3
 TICK = 0.02
 
 
+@pytest.fixture(autouse=True)
+def _no_pgoptions(monkeypatch):
+    """Keep a PGOPTIONS in the developer's shell out of the options asserted here.
+
+    A Postgres URL without options starts from it, as libpq does, so a
+    ``-c search_path=tenant`` there would end up in the expected strings.
+    """
+    monkeypatch.delenv("PGOPTIONS", raising=False)
+
+
 async def _ticks_while_consuming(agen):
     """Drain *agen*, counting event-loop ticks."""
     stop = asyncio.Event()
@@ -42,6 +52,19 @@ def _slow(*_args, **_kwargs):
     return {}
 
 
+def _pg_conn():
+    """A mock connection whose session resolves one schema.
+
+    Postgres introspection first asks the session which schemas its search
+    path resolves to. A bare MagicMock answers with none, and then nothing is
+    extracted -- so the stalls and failures patched into extraction below
+    would never run.
+    """
+    conn = MagicMock()
+    conn.cursor.return_value.fetchall.return_value = [("public",)]
+    return conn
+
+
 @pytest.mark.unit
 @patch("api.loaders.postgres_loader.load_to_graph")
 @patch("api.loaders.postgres_loader.PostgresLoader.extract_relationships", _slow)
@@ -50,7 +73,7 @@ def _slow(*_args, **_kwargs):
 async def test_postgres_load_does_not_block_the_loop(mock_connect, mock_load_to_graph):
     def slow_connect(*_args, **_kwargs):
         time.sleep(STALL)
-        return MagicMock()
+        return _pg_conn()
 
     mock_connect.side_effect = slow_connect
 
@@ -114,7 +137,7 @@ async def test_cancelling_a_schema_load_still_closes_the_connection(
     ``finally`` instead would either race the in-flight introspection or, where
     there was no ``finally`` at all, leak the connection outright.
     """
-    conn = MagicMock()
+    conn = _pg_conn() if loader == "PostgresLoader" else MagicMock()
     loader_cls = {"PostgresLoader": PostgresLoader, "MySQLLoader": MySQLLoader}[loader]
     connect_name = (
         "psycopg2.connect" if loader == "PostgresLoader" else "pymysql.connect"
@@ -166,7 +189,7 @@ async def test_failed_introspection_still_closes_the_connection(
     closed only on the success path, so any failure left the connection open,
     and repeated failures exhaust database sessions.
     """
-    conn = MagicMock()
+    conn = _pg_conn() if loader == "PostgresLoader" else MagicMock()
     loader_cls = {"PostgresLoader": PostgresLoader, "MySQLLoader": MySQLLoader}[loader]
     connect_name = (
         "psycopg2.connect" if loader == "PostgresLoader" else "pymysql.connect"
