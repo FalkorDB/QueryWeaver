@@ -62,7 +62,7 @@ docker run -p 5000:5000 -it \
 > when you put QueryWeaver behind HTTPS, so the session cookie is marked
 > `Secure`. See [Application environment](#application-environment).
 
-> Note: QueryWeaver supports multiple AI providers. You can use `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or `AZURE_API_KEY`. See the [AI/LLM configuration](#aillm-configuration) section for details.
+> Note: QueryWeaver supports multiple AI providers, including OpenAI, Gemini, Anthropic, Cohere, OrcaRouter, Ollama, and Azure. See the [AI/LLM configuration](#aillm-configuration) section for details.
 
 > For a full list of configuration options, consult `.env.example`.
 
@@ -529,7 +529,7 @@ APP_ENV=development
 
 QueryWeaver supports multiple AI providers. Set one API key and QueryWeaver auto-detects which provider to use.
 
-**Priority order:** Ollama > OpenAI > Gemini > Anthropic > Cohere > Azure (default)
+**Priority order:** Ollama > OpenAI > Gemini > Anthropic > Cohere > OrcaRouter > Azure (default)
 
 | Provider | API Key | Default Models |
 |----------|---------|----------------|
@@ -538,6 +538,7 @@ QueryWeaver supports multiple AI providers. Set one API key and QueryWeaver auto
 | Google Gemini | `GEMINI_API_KEY` | `gemini/gemini-3-pro-preview`, `gemini/gemini-embedding-001` |
 | Anthropic | `ANTHROPIC_API_KEY` | `anthropic/claude-sonnet-4-5-20250929`, `voyage/voyage-3`* |
 | Cohere | `COHERE_API_KEY` | `cohere/command-a-03-2025`, `cohere/embed-v4.0` |
+| OrcaRouter | `ORCAROUTER_API_KEY` | `orcarouter/openai/gpt-4o-mini`, `orcarouter/openai/text-embedding-3-small` |
 | Azure OpenAI | `AZURE_API_KEY` | `azure/gpt-4.1`, `azure/text-embedding-ada-002` |
 
 \* Anthropic has no native embeddings. You must set `VOYAGE_API_KEY` or `EMBEDDING_MODEL` for embeddings, otherwise startup will fail with an error.
@@ -549,9 +550,17 @@ COMPLETION_MODEL=gemini/gemini-3-pro-preview
 EMBEDDING_MODEL=gemini/gemini-embedding-001
 ```
 
-Both must match your API key's provider.
+Model overrides must match their API key's provider, except when intentionally
+using a separate provider for embeddings.
 
 To change only one provider's defaults, set `<PROVIDER>_MODEL` / `<PROVIDER>_EMBEDDING_MODEL` to a bare model name (e.g. `AZURE_MODEL=my-gpt-deployment`). `COMPLETION_MODEL` / `EMBEDDING_MODEL` take precedence over these. Anthropic has no `ANTHROPIC_EMBEDDING_MODEL`; its embeddings come from `VOYAGE_API_KEY` (fixed `voyage/voyage-3`) or `EMBEDDING_MODEL`.
+
+For OrcaRouter, the per-provider model names include the upstream provider,
+such as `ORCAROUTER_MODEL=anthropic/claude-sonnet-4.6`. Global overrides and
+custom models additionally need the `orcarouter/` prefix, for example
+`COMPLETION_MODEL=orcarouter/anthropic/claude-sonnet-4.6`. Model availability
+depends on the OrcaRouter account. Graphiti conversation memory is currently
+available only with the OpenAI and Azure providers.
 
 #### Docker examples with AI configuration
 

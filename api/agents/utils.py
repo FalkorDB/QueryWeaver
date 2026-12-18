@@ -8,7 +8,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List
 
 from litellm import batch_completion, completion
-from api.config import Config
+from api.config import Config, litellm_model_kwargs
 
 # Backoff between retryable failures: base doubles per attempt, capped so a
 # late retry cannot sleep away the whole budget. Module-level so tests can
@@ -167,13 +167,10 @@ def run_completion(messages: List[Dict[str, str]], custom_model: str | None = No
     Returns the content string from the first choice.
     """
     base_args = {
-        "model": custom_model if custom_model else Config.COMPLETION_MODEL,
+        **litellm_model_kwargs(custom_model or Config.COMPLETION_MODEL, custom_api_key),
         "messages": messages,
         "top_p": 1,
     }
-    if custom_api_key:
-        base_args["api_key"] = custom_api_key
-
     overrides = {
         key: kwargs[key]
         for key in ("timeout", "max_retries", "num_retries")
@@ -256,6 +253,11 @@ def run_batch_completion(messages_list: List[List[Dict[str, str]]], *,
     Returns a list aligned with *messages_list*; an item that never succeeded
     holds its final exception, which is the contract callers already handle.
     """
+    if "model" in base_args:
+        base_args = {
+            **base_args,
+            **litellm_model_kwargs(base_args["model"], base_args.get("api_key")),
+        }
     results: List[Any] = [None] * len(messages_list)
     pending = list(range(len(messages_list)))
     attempts = Config.llm_attempts()
