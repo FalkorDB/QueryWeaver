@@ -2,6 +2,7 @@
 import json
 from typing import Dict, List, Optional, TypedDict
 
+from api.agents.errors import EmptyCompletionError
 from api.agents.utils import run_batch_completion, run_completion
 from api.config import Config
 
@@ -155,14 +156,19 @@ def generate_db_description(
 
     # Via run_completion for the shared timeout, retry budget and duration
     # logging. Blocking: async callers must offload it (see graph_loader).
-    return run_completion(
-        [
-            {"role": "system", "content": "You are a helpful assistant."},
-            {"role": "user", "content": prompt},
-        ],
-        label="db_description",
-        temperature=temperature,
-        max_tokens=max_tokens,
-        n=1,
-        stop=None,
-    )
+    try:
+        return run_completion(
+            [
+                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": prompt},
+            ],
+            label="db_description",
+            temperature=temperature,
+            max_tokens=max_tokens,
+            n=1,
+            stop=None,
+        )
+    except EmptyCompletionError:
+        # Like a table falling back to its name: a description the model would
+        # not write is no reason to fail the whole schema load.
+        return f"{db_name} is a database with the tables {tables_formatted}."
