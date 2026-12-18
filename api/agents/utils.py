@@ -3,6 +3,7 @@
 import json
 import logging
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List
@@ -316,38 +317,72 @@ class BaseAgent:  # pylint: disable=too-few-public-methods
         self.custom_model = custom_model
 
 
-def parse_response(response: str) -> Dict[str, Any]:
-    """
-    Parse Claude's response to extract the analysis.
-    Handles cases where LLM returns multiple JSON blocks by extracting the last valid one.
+def _json_candidates(response: str) -> Iterator[tuple[str, bool]]:
+    """Yield candidate text and whether the scanner found its closing brace."""
+    depth = 0
+    start_idx = 0
+    in_string = False
+    escaped = False
 
-    Args:
-        response: Claude's response string
+    for i, char in enumerate(response):
+        if in_string:
+            if char in '\r\n':
+                # A backslash cannot escape a raw line break in JSON.
+                yield response[start_idx:i], False
+                in_string = False
+                escaped = False
+                depth = 0
+            elif escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"' and depth > 0:
+            in_string = True
+        elif char == '{':
+            if depth == 0:
+                start_idx = i
+            depth += 1
+        elif char == '}' and depth > 0:
+            depth -= 1
+            if depth == 0:
+                yield response[start_idx:i+1], True
 
-    Returns:
-        Parsed analysis results
-    """
+    if depth > 0:
+        yield response[start_idx:], False
+
+
+def _recover_analysis(response: str, required_fields: tuple[str, ...]) -> Dict[str, Any] | None:
+    """Try later object starts that satisfy the caller's required fields."""
+    decoder = json.JSONDecoder()
+    start = response.rfind("{")
+    while start != -1:
+        try:
+            analysis, _ = decoder.raw_decode(response, start)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if isinstance(analysis, dict) and all(field in analysis for field in required_fields):
+                return analysis
+        start = response.rfind("{", 0, start)
+    return None
+
+
+def parse_response(
+    response: str,
+    required_fields: tuple[str, ...] = ("is_sql_translatable", "sql_query"),
+) -> Dict[str, Any]:
+    """Extract the last valid analysis object from an LLM response."""
     try:
-        # Try to find all JSON blocks (anything between { and })
-        # and parse the last valid one (LLM sometimes corrects itself)
-        # Find all potential JSON blocks
-        json_blocks = []
-        depth = 0
-        start_idx = None
-
-        for i, char in enumerate(response):
-            if char == '{':
-                if depth == 0:
-                    start_idx = i
-                depth += 1
-            elif char == '}':
-                depth -= 1
-                if depth == 0 and start_idx is not None:
-                    json_blocks.append(response[start_idx:i+1])
-                    start_idx = None
-
         # Try to parse JSON blocks from last to first (prefer the corrected version)
-        for json_str in reversed(json_blocks):
+        for json_str, complete in reversed(list(_json_candidates(response))):
+            if not complete:
+                # An unfinished draft can hide a correction after a complete object.
+                recovered = _recover_analysis(json_str, required_fields)
+                if recovered is not None:
+                    return recovered
+                continue
             try:
                 analysis = json.loads(json_str)
                 # Validate it has required fields
@@ -363,6 +398,9 @@ def parse_response(response: str) -> Dict[str, Any]:
         analysis = json.loads(json_str)
         return analysis
     except (json.JSONDecodeError, ValueError) as e:
+        recovered = _recover_analysis(response, required_fields)
+        if recovered is not None:
+            return recovered
         # Fallback if JSON parsing fails
         return {
             "is_sql_translatable": False,
