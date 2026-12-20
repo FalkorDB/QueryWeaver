@@ -14,7 +14,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Spellcheck
-        uses: rojopolis/spellcheck-github-actions@78be9dbb78217f6319c989414ffa21aae05abf37 # 1
+        uses: rojopolis/spellcheck-github-actions@e168b6cb3ffd277524f28dbcfec201ebe2095577 # 1
         with:
           config_path: .github/spellcheck-settings.yml
           task_name: Markdown
