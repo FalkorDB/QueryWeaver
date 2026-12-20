@@ -1808,7 +1808,7 @@ wheels = [
 
 [[package]]
 name = "openai"
-version = "3.63.0"
+version = "3.72.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -1818,9 +1818,9 @@ dependencies = [
     { name = "sniffio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a3/f9/8cd6cb229260dd80be128079f27c705ffe2e828cad446b73d3b72b3da942/openai-3.63.0.tar.gz", hash = "sha256:d97e2cc745641c855140205671aea7b5d262219764340916ee4d96b94c806ce4", size = 2419406, upload-time = "2026-12-03T05:41:34.297Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fc/8c/43aed2d4019381d47a60e2a1ffac93ba8874a7f4be55ea085e89cb48ff32/openai-3.72.0.tar.gz", hash = "sha256:f61827ddd51b8bbbe9f889633630f26a0faad93cd3e1aeac6db43578b53d68dd", size = 2586800, upload-time = "2026-12-16T22:30:39.968Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7b/b7/ef0bc74ed9d6d0c79a0b50bb36963a184a4631385eb1354c01630251b534/openai-3.63.0-py3-none-any.whl", hash = "sha256:51dbe5be02a11eb18b8ac35f2e89bdfbed42b40516f371648197bf7c4e721625", size = 2483418, upload-time = "2026-12-03T05:41:32.002Z" },
+    { url = "https://files.pythonhosted.org/packages/86/08/fa9dfffadb0dcbf5441dccf48127976c0f683c77dd721fc25c1fefe4de25/openai-3.72.0-py3-none-any.whl", hash = "sha256:81a0b6989d73d526a3ea44db9cb2567655c84d137f94019e4eafdc2361790c1b", size = 2719760, upload-time = "2026-12-16T22:30:37.491Z" },
 ]
 
 [[package]]
