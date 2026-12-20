@@ -9,6 +9,7 @@ warehouse.
 """
 
 import inspect
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -36,16 +37,37 @@ def test_loader_accepts_explicit_db_handle(loader, method):
     )
 
 
+URLS = {
+    PostgresLoader: "postgresql://u:p@h:5432/user_db",
+    MySQLLoader: "mysql://u:p@h:3306/user_db",
+    SnowflakeLoader: "snowflake://u:p@acct/user_db/PUBLIC?warehouse=wh",
+}
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("loader", LOADERS, ids=lambda l: l.__name__)
-def test_loader_refresh_resolves_the_handle(loader):
-    """Refresh must resolve the passed handle, not reach for the singleton.
+async def test_loader_refresh_hands_on_the_handle_and_graph(loader):
+    """Refresh loads into the graph it was given, through the caller's handle.
 
     Using the module-level ``api.extensions.db`` ignores the caller's handle,
-    which is what the parameter exists to provide.
+    which is what the parameter exists to provide. And the graph is the one
+    named, not one rebuilt from it: cutting ``user_1_user_db`` at its last
+    underscore gave ``user_1_user`` as the prefix, so the reload went to
+    ``user_1_user_user_db``.
     """
-    source = inspect.getsource(getattr(loader, "refresh_graph_schema"))
-    assert "resolve_db(" in source, f"{loader.__name__} should use resolve_db(db)"
-    assert "from api.extensions import db" not in source, (
-        f"{loader.__name__} refresh ignores the caller's handle"
-    )
+    module = inspect.getmodule(loader)
+    handle = object()
+
+    async def introspect(*_args, **_kwargs):
+        return {}, {}
+
+    with patch.object(module, "run_introspection", introspect), \
+         patch.object(module, "load_to_graph", AsyncMock()) as load_to_graph:
+        success, _message = await loader.refresh_graph_schema(
+            "user_1_user_db", URLS[loader], db=handle
+        )
+
+    assert success
+    load_to_graph.assert_awaited_once()
+    assert load_to_graph.await_args.args[0] == "user_1_user_db"
+    assert load_to_graph.await_args.kwargs["db"] is handle
