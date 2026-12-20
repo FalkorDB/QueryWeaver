@@ -67,7 +67,7 @@ class EmbeddingsModel:
         started = time.monotonic()
         try:
             embeddings = embedding(
-                model=self.model_name, input=text, **self._embedding_kwargs()
+                **litellm_model_kwargs(self.model_name), input=text, **self._embedding_kwargs()
             )
         except Exception:
             logging.warning(
@@ -94,7 +94,7 @@ class EmbeddingsModel:
 
         """
         response = embedding(
-            input=["Hello World"], model=self.model_name, **self._embedding_kwargs()
+            input=["Hello World"], **litellm_model_kwargs(self.model_name), **self._embedding_kwargs()
         )
         size = len(response.data[0]["embedding"])
         return size
@@ -106,7 +106,21 @@ def _with_prefix(model: str, provider: str) -> str:
     return prefix + model.removeprefix(prefix)
 
 
-SUPPORTED_VENDORS = ("openai", "anthropic", "gemini", "azure", "ollama", "cohere")
+SUPPORTED_VENDORS = ("openai", "anthropic", "gemini", "azure", "ollama", "cohere", "orcarouter")
+
+
+def litellm_model_kwargs(model: str, api_key: str | None = None) -> dict:
+    """Translate OrcaRouter model IDs to LiteLLM's OpenAI-compatible provider."""
+    if model.startswith("orcarouter/"):
+        key = api_key or os.getenv("ORCAROUTER_API_KEY")
+        if not key:
+            raise ValueError("ORCAROUTER_API_KEY is required for OrcaRouter models")
+        return {
+            "model": f"openai/{model.removeprefix('orcarouter/')}",
+            "api_base": "https://api.orcarouter.ai/v1",
+            "api_key": key,
+        }
+    return {"model": model, **({"api_key": api_key} if api_key else {})}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -125,6 +139,7 @@ _PROVIDERS = (
     _Provider("gemini", "GEMINI_API_KEY", "gemini-3-pro-preview", "gemini-embedding-001"),
     _Provider("anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-4-5-20250929", None),
     _Provider("cohere", "COHERE_API_KEY", "command-a-03-2025", "embed-v4.0"),
+    _Provider("orcarouter", "ORCAROUTER_API_KEY", "openai/gpt-4o-mini", "openai/text-embedding-3-small"),
 )
 # Used when none of the above is configured.
 _FALLBACK = _Provider("azure", None, "gpt-4.1", "text-embedding-ada-002")
@@ -200,7 +215,7 @@ class Config:  # pylint: disable=too-many-instance-attributes
     Configuration class for the text2sql module.
     """
 
-    # Priority: Ollama > OpenAI > Gemini > Anthropic > Cohere > Azure (default)
+    # Priority: Ollama > OpenAI > Gemini > Anthropic > Cohere > OrcaRouter > Azure (default)
     LLM_PROVIDER, COMPLETION_MODEL, EMBEDDING_MODEL_NAME = _resolve_llm(os.environ)
     AZURE_FLAG = LLM_PROVIDER == "azure"
 
