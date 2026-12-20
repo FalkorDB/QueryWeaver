@@ -123,3 +123,34 @@ async def test_a_reload_that_fails_before_writing_leaves_the_graph(client, graph
     assert sorted(await _rows(
         client, graph_id, "MATCH (c:Column)-[:BELONGS_TO]->(:Table {name: 'orders'}) RETURN c.name"
     )) == [("id",), ("in_public",)]
+
+
+async def test_a_reload_whose_embeddings_fail_leaves_the_graph(client, graph_id):
+    """Embedding is a provider call too, so it is done before the old graph goes."""
+    await _load(client, graph_id, {"orders": _table("id", "in_public")})
+
+    async def rate_limited(_texts):
+        raise RuntimeError("rate limited")
+
+    with patch.object(graph_loader, "embed_off_loop", rate_limited), \
+         pytest.raises(RuntimeError):
+        await _load(client, graph_id, {"orders": _table("id", "in_user_schema")})
+
+    assert sorted(await _rows(
+        client, graph_id, "MATCH (c:Column)-[:BELONGS_TO]->(:Table {name: 'orders'}) RETURN c.name"
+    )) == [("id",), ("in_public",)]
+
+
+async def test_a_column_batch_that_fails_is_embedded_one_by_one(client, graph_id):
+    """A failed batch falls back to one call per column, and every column is written."""
+    async def no_batches(texts):
+        if isinstance(texts, list):
+            raise RuntimeError("batch too large")
+        return await _embed(texts)
+
+    with patch.object(graph_loader, "embed_off_loop", no_batches):
+        await _load(client, graph_id, {"orders": _table("id", "total", "placed_at")})
+
+    assert sorted(await _rows(
+        client, graph_id, "MATCH (c:Column)-[:BELONGS_TO]->(:Table {name: 'orders'}) RETURN c.name"
+    )) == [("id",), ("placed_at",), ("total",)]
