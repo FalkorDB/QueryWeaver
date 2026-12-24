@@ -2,6 +2,7 @@
 # pylint: disable=line-too-long,trailing-whitespace
 
 import asyncio
+import contextlib
 import logging
 import time
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from api.core.pipeline import (
     validate_custom_model,
 )
 from api.agents import AnalysisAgent, RelevancyAgent, FollowUpAgent
+from api.agents.errors import EMPTY_COMPLETION_MESSAGES, EmptyCompletionError
 from api.agents.healer_agent import HealerAgent
 from api.core.db_resolver import resolve_db
 from api.core.result_models import QueryAnalysis, QueryMetadata, QueryResult, RefreshResult
@@ -305,7 +307,16 @@ def _build_query_result(  # pylint: disable=too-many-arguments,too-many-position
     )
 
 
-async def run_query(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+def _log_empty_completion(exc: EmptyCompletionError) -> str:
+    """Log an unusable model answer and return what the user is told."""
+    logging.warning(
+        "Query stopped: %s gave no usable answer at %s (%s, finish_reason=%s)",
+        exc.model, exc.label, exc.reason, exc.finish_reason,
+    )
+    return EMPTY_COMPLETION_MESSAGES[exc.reason]
+
+
+async def run_query(
     user_id: str,
     graph_id: str,
     chat_data: Any,
@@ -317,6 +328,12 @@ async def run_query(  # pylint: disable=too-many-locals,too-many-branches,too-ma
     React frontend already parses) and ends with a ``_Final(QueryResult)``
     sentinel carrying the structured result for SDK callers.
 
+    When a model answers with nothing usable (``EmptyCompletionError``: a
+    refusal, or ``max_tokens`` spent before any text) the run ends with an
+    ``error`` event saying so, and a result carrying the same sentence as
+    ``error_message``. Left to propagate, the route could only report it as an
+    internal error.
+
     Args:
         user_id: Namespacing identifier.
         graph_id: Un-prefixed graph id; namespacing is applied internally.
@@ -326,6 +343,31 @@ async def run_query(  # pylint: disable=too-many-locals,too-many-branches,too-ma
         db: Optional FalkorDB handle; resolves to the server singleton when
             ``None``.
     """
+    overall_start = time.perf_counter()
+    async with contextlib.aclosing(
+        _run_query(user_id, graph_id, chat_data, db)
+    ) as events:
+        try:
+            async for event in events:
+                yield event
+        except EmptyCompletionError as exc:
+            message = _log_empty_completion(exc)
+            yield {"type": "error", "final_response": True, "message": message}
+            yield _Final(_build_query_result(
+                sql_query="", results=[], ai_response=message,
+                is_valid=False,
+                execution_time=time.perf_counter() - overall_start,
+                error_message=message,
+            ))
+
+
+async def _run_query(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+    user_id: str,
+    graph_id: str,
+    chat_data: Any,
+    db: Optional["FalkorDB"],
+) -> AsyncGenerator[Union[dict, _Final], None]:
+    """The steps of :func:`run_query`, which owns the documented contract."""
     overall_start = time.perf_counter()
     namespaced = graph_name(user_id, graph_id)
     queries_history, result_history, instructions, use_user_rules = (
@@ -630,6 +672,17 @@ async def run_query(  # pylint: disable=too-many-locals,too-many-branches,too-ma
             "final_response": True,
             "message": user_readable_response,
         }
+    except EmptyCompletionError as e:
+        # The healer or the results summary had nothing to say; calling that
+        # an SQL execution error would send the user after the wrong problem.
+        execution_error_msg = _log_empty_completion(e)
+        yield {
+            "type": "error",
+            "final_response": True,
+            "message": execution_error_msg,
+        }
+        if not user_readable_response:
+            user_readable_response = execution_error_msg
     except Exception as e:  # pylint: disable=broad-exception-caught
         execution_error_msg = str(e)
         logging.error("Error executing SQL query: %s", str(e))  # nosemgrep
