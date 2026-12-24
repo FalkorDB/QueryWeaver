@@ -5,7 +5,7 @@ import datetime
 import decimal
 import logging
 import re
-from typing import AsyncGenerator, Dict, Any, List, Tuple
+from typing import AsyncGenerator, Dict, Any, List, Optional, Tuple
 
 import tqdm
 import pymysql
@@ -191,10 +191,12 @@ class MySQLLoader(BaseLoader):
                 conn.close()
 
     @staticmethod
-    async def load(  # pylint: disable=arguments-differ
+    async def load(
         prefix: str,
         connection_url: str,
         db=None,
+        *,
+        graph_id: Optional[str] = None,
     ) -> AsyncGenerator[tuple[bool, str], None]:
         """
         Load the graph data from a MySQL database into the graph database.
@@ -203,6 +205,8 @@ class MySQLLoader(BaseLoader):
             connection_url: MySQL connection URL in format:
                           mysql://username:password@host:port/database
             db: Optional FalkorDB handle; falls back to the server singleton.
+            graph_id: Load into this graph instead of ``{prefix}_{database}``.
+                A refresh passes the graph it is refreshing.
 
         Returns:
             Tuple[bool, str]: Success status and message
@@ -219,7 +223,7 @@ class MySQLLoader(BaseLoader):
 
             # Load data into graph
             yield True, "Loading data into graph..."
-            await load_to_graph(f"{prefix}_{db_name}", entities, relationships,
+            await load_to_graph(graph_id or f"{prefix}_{db_name}", entities, relationships,
                          db_name=db_name, db_url=connection_url, db=db)
 
             yield True, (f"MySQL schema loaded successfully. "
@@ -471,55 +475,6 @@ class MySQLLoader(BaseLoader):
             return True, first_word
 
         return False, ""
-
-    @staticmethod
-    async def refresh_graph_schema(graph_id: str, db_url: str, db=None) -> Tuple[bool, str]:
-        """
-        Refresh the graph schema by clearing existing data and reloading from the database.
-
-        Args:
-            graph_id: The graph ID to refresh
-            db_url: Database connection URL
-            db: Optional FalkorDB handle; falls back to the server singleton.
-
-        Returns:
-            Tuple of (success, message)
-        """
-        try:
-            logging.info("Schema modification detected. Refreshing graph schema.")
-
-            from api.core.db_resolver import resolve_db  # pylint: disable=import-outside-toplevel
-
-            # Clear existing graph data
-            # Drop current graph before reloading
-            graph = resolve_db(db).select_graph(graph_id)
-            await graph.delete()
-
-            # Extract prefix from graph_id (remove database name part)
-            # graph_id format is typically "prefix_database_name"
-            parts = graph_id.split('_')
-            if len(parts) >= 2:
-                # Reconstruct prefix by joining all parts except the last one
-                prefix = '_'.join(parts[:-1])
-            else:
-                prefix = graph_id
-
-            # Reuse the existing load method to reload the schema
-            success, message = await MySQLLoader.load(prefix, db_url, db=db)
-
-            if success:
-                logging.info("Graph schema refreshed successfully.")
-                return True, message
-
-            logging.error("Schema refresh failed")
-            return False, "Failed to reload schema"
-
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            # Log the error and return failure
-            logging.error("Error refreshing graph schema: %s", str(e))
-            error_msg = "Error refreshing graph schema"
-            logging.error(error_msg)
-            return False, error_msg
 
     @staticmethod
     def execute_sql_query(sql_query: str, db_url: str) -> List[Dict[str, Any]]:
