@@ -411,7 +411,7 @@ request = QueryRequest(
     instructions="Use created_at for date filtering",
     # Optional per-request LLM overrides — bypass env-based config
     custom_api_key="sk-...",
-    custom_model="openai/gpt-4.1",
+    custom_model="openai/gpt-6.2-sol",
 )
 
 result = await qw.query("mydb", request)
@@ -534,24 +534,26 @@ QueryWeaver supports multiple AI providers. Set one API key and QueryWeaver auto
 | Provider | API Key | Default Models |
 |----------|---------|----------------|
 | Ollama | `OLLAMA_MODEL` | `ollama/<your-model>`, `ollama/nomic-embed-text` |
-| OpenAI | `OPENAI_API_KEY` | `openai/gpt-4.1`, `openai/text-embedding-ada-002` |
-| Google Gemini | `GEMINI_API_KEY` | `gemini/gemini-3-pro-preview`, `gemini/gemini-embedding-001` |
-| Anthropic | `ANTHROPIC_API_KEY` | `anthropic/claude-sonnet-4-5-20250929`, `voyage/voyage-3`* |
-| Cohere | `COHERE_API_KEY` | `cohere/command-a-03-2025`, `cohere/embed-v4.0` |
-| Azure OpenAI | `AZURE_API_KEY` | `azure/gpt-4.1`, `azure/text-embedding-ada-002` |
+| OpenAI | `OPENAI_API_KEY` | `openai/gpt-6.2-sol`, `openai/text-embedding-ada-002` |
+| Google Gemini | `GEMINI_API_KEY` | `gemini/gemini-helium`, `gemini/gemini-embedding-001` |
+| Anthropic | `ANTHROPIC_API_KEY` | `anthropic/claude-sonnet-5-6`, `voyage/voyage-3`* |
+| Cohere | `COHERE_API_KEY` | `cohere/command-a-plus-05-2026`, `cohere/embed-v4.0` |
+| Azure OpenAI | `AZURE_API_KEY` | `azure/gpt-6.2-sol`, `azure/text-embedding-ada-002` |
 
 \* Anthropic has no native embeddings. You must set `VOYAGE_API_KEY` or `EMBEDDING_MODEL` for embeddings, otherwise startup will fail with an error.
 
 **Optional: Override default models**
 
 ```bash
-COMPLETION_MODEL=gemini/gemini-3-pro-preview
+COMPLETION_MODEL=gemini/gemini-helium
 EMBEDDING_MODEL=gemini/gemini-embedding-001
 ```
 
 Both must match your API key's provider.
 
-To change only one provider's defaults, set `<PROVIDER>_MODEL` / `<PROVIDER>_EMBEDDING_MODEL` to a bare model name (e.g. `AZURE_MODEL=my-gpt-deployment`). `COMPLETION_MODEL` / `EMBEDDING_MODEL` take precedence over these. Anthropic has no `ANTHROPIC_EMBEDDING_MODEL`; its embeddings come from `VOYAGE_API_KEY` (fixed `voyage/voyage-3`) or `EMBEDDING_MODEL`.
+To change only one provider's defaults, set `<PROVIDER>_MODEL` / `<PROVIDER>_EMBEDDING_MODEL` to a bare model name (e.g. `AZURE_MODEL=gpt-6.2-sol-prod`). `COMPLETION_MODEL` / `EMBEDDING_MODEL` take precedence over these. Anthropic has no `ANTHROPIC_EMBEDDING_MODEL`; its embeddings come from `VOYAGE_API_KEY` (fixed `voyage/voyage-3`) or `EMBEDDING_MODEL`.
+
+On Azure the model name is your deployment name, so the defaults need deployments called `gpt-6.2-sol` and, for conversation memory, `gpt-6-luna` (override with `AZURE_SMALL_MODEL`). Keep the model's name at the start of a custom deployment name: that is how LiteLLM knows which settings the model accepts.
 
 #### Docker examples with AI configuration
 

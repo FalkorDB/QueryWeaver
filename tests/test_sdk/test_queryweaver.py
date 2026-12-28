@@ -360,7 +360,7 @@ class TestModels:
         req = QueryRequest(
             question="test",
             custom_api_key="sk-test-123",
-            custom_model="openai/gpt-4.1",
+            custom_model="openai/gpt-6.2-sol",
         )
         assert req.custom_api_key == "sk-test-123"
-        assert req.custom_model == "openai/gpt-4.1"
+        assert req.custom_model == "openai/gpt-6.2-sol"

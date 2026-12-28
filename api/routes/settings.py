@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from litellm import completion
 
+from api.agents.utils import reasoning_args
 from api.config import Config
 from api.auth.user_management import token_required
 from api.routes.tokens import UNAUTHORIZED_RESPONSE
@@ -24,7 +25,7 @@ class ValidateKeyRequest(BaseModel):
     """Request model for API key validation."""
     api_key: str
     vendor: str = "openai"
-    model: str = "gpt-3.5-turbo"
+    model: str = "gpt-6-luna"
 
 
 @settings_router.post("/validate-api-key", responses={401: UNAUTHORIZED_RESPONSE})
@@ -85,8 +86,11 @@ async def validate_api_key(request: Request, data: ValidateKeyRequest):  # pylin
                 completion,
                 model=full_model_name,
                 messages=[{"role": "user", "content": "test"}],
-                max_tokens=1,
+                # A reasoning model thinks before it answers and may fail
+                # outright when the limit leaves no room for that.
+                max_tokens=4000,
                 api_key=api_key,
+                **reasoning_args(full_model_name, "low"),
                 # One bounded attempt, retries off: a key-validation probe
                 # wants the provider's verdict, and a 401 is that verdict -
                 # replaying it would only delay the answer.

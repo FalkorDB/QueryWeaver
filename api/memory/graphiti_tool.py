@@ -783,7 +783,7 @@ class AzureOpenAIConfig:
         # Extract just the model name without provider prefix for Graphiti
         self.embedding_model = extract_embedding_model_name(Config.EMBEDDING_MODEL_NAME)
             
-        self.small_model = os.getenv('AZURE_SMALL_MODEL', 'gpt-4o-mini')
+        self.small_model = os.getenv('AZURE_SMALL_MODEL', 'gpt-6-luna')
         
         # Use model names directly instead of deployment names
         self.llm_deployment = self.model_choice

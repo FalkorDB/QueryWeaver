@@ -149,9 +149,28 @@ def _attempt(base_args: Dict[str, Any], remaining: float, overrides: Dict[str, A
     })
 
 
-def run_completion(messages: List[Dict[str, str]], custom_model: str | None = None,
+def reasoning_args(model: str, effort: str) -> Dict[str, Any]:
+    """Provider kwargs that make one call valid on reasoning and older models.
+
+    Reasoning models take an effort level and reject the sampling settings the
+    agents send (``temperature``, ``top_p``); older models are the reverse.
+    ``drop_params`` has LiteLLM leave out whatever *model* does not accept. It
+    is passed per call because the global flag would also change LiteLLM for an
+    application that embeds the SDK.
+
+    Ollama is skipped: LiteLLM turns an effort into ``think: true`` for every
+    local model, including those that cannot think.
+    """
+    args: Dict[str, Any] = {"drop_params": True}
+    if not model.startswith(("ollama/", "ollama_chat/")):
+        args["reasoning_effort"] = effort
+    return args
+
+
+def run_completion(messages: List[Dict[str, str]],  # pylint: disable=too-many-locals
+                   custom_model: str | None = None,
                    custom_api_key: str | None = None, *, label: str = "llm",
-                   **kwargs) -> str:
+                   effort: str = "low", **kwargs) -> str:
     """Run an LLM completion with optional custom model/key overrides.
 
     Bounds the call with ``Config.llm_call_bounds()``: ``LLM_TIMEOUT`` is the
@@ -160,6 +179,11 @@ def run_completion(messages: List[Dict[str, str]], custom_model: str | None = No
     2026-07-29 demo failure was an LLM call that stalled with no timeout and
     left no trace of how long it ran. ``label`` names the caller in those log
     lines and is not forwarded to the provider.
+
+    ``effort`` is how hard a reasoning model thinks. Most steps classify or
+    rephrase, so the default is ``low``; the steps that write SQL raise it.
+    Thinking is billed as output and counts against ``max_tokens``, so a caller
+    setting ``max_tokens`` must leave room for it.
 
     A caller may still override the bounds explicitly; doing so is logged so it
     cannot silently weaken the ceiling.
@@ -171,6 +195,7 @@ def run_completion(messages: List[Dict[str, str]], custom_model: str | None = No
         "messages": messages,
         "top_p": 1,
     }
+    base_args.update(reasoning_args(base_args["model"], effort))
     if custom_api_key:
         base_args["api_key"] = custom_api_key
 
@@ -268,6 +293,7 @@ def run_batch_completion(messages_list: List[List[Dict[str, str]]], *,
 
         started = time.monotonic()
         batch = batch_completion(**{
+            **reasoning_args(base_args["model"], "low"),
             **base_args,
             "messages": [messages_list[i] for i in pending],
             **Config.llm_call_bounds(timeout=remaining),

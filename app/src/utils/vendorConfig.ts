@@ -8,12 +8,21 @@ export interface VendorConfig {
 }
 
 export const AI_VENDORS: VendorConfig[] = [
-  { value: 'openai', label: 'OpenAI', keyPrefix: 'sk-', exampleModel: 'gpt-4.1' },
-  { value: 'google', label: 'Google', keyPrefix: '', exampleModel: 'gemini-3-pro-preview' },
-  { value: 'anthropic', label: 'Anthropic', keyPrefix: 'sk-ant-', exampleModel: 'claude-sonnet-4-5-20250929' },
+  { value: 'openai', label: 'OpenAI', keyPrefix: 'sk-', exampleModel: 'gpt-6.2-sol' },
+  { value: 'google', label: 'Google', keyPrefix: '', exampleModel: 'gemini-helium' },
+  { value: 'anthropic', label: 'Anthropic', keyPrefix: 'sk-ant-', exampleModel: 'claude-sonnet-5-6' },
 ];
 
-export const DEFAULT_MODEL = 'gpt-4.1';
+export const DEFAULT_MODEL = 'gpt-6.2-sol';
+
+// Names this app used to prefill. Browsers saved them without the user choosing
+// them, and the providers have retired them or are about to.
+const FORMER_DEFAULT_MODELS = ['gpt-4.1', 'gemini-3-pro-preview', 'claude-sonnet-4-5-20250929'];
+
+export function replaceFormerDefault(modelName: string, vendor: AIVendor): string {
+  if (!FORMER_DEFAULT_MODELS.includes(modelName)) return modelName;
+  return getVendorConfig(vendor)?.exampleModel ?? DEFAULT_MODEL;
+}
 
 const VENDOR_PREFIX_MAP: Record<AIVendor, string> = {
   openai: 'openai',

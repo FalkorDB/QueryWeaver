@@ -271,7 +271,7 @@ class QueryWeaver:
             chat_history: Conversation context.
             custom_api_key: Per-request override for the LLM API key.
             custom_model: Per-request override for the LLM model
-                (``vendor/model`` format, e.g. ``openai/gpt-4.1``).
+                (``vendor/model`` format, e.g. ``openai/gpt-6.2-sol``).
 
         Returns:
             QueryResult with execution results.

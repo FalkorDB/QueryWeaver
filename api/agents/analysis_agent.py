@@ -39,7 +39,7 @@ class AnalysisAgent(BaseAgent):
 
         response = run_completion(
             self.messages, self.custom_model, self.custom_api_key,
-            label="analysis", temperature=0,
+            label="analysis", effort="medium", temperature=0,
         )
         analysis = parse_response(response)
         if isinstance(analysis["ambiguities"], list):

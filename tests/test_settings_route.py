@@ -34,12 +34,12 @@ class TestValidateKeyRequest:
     def test_defaults(self):
         req = ValidateKeyRequest(api_key="sk-test123456")
         assert req.vendor == "openai"
-        assert req.model == "gpt-3.5-turbo"
+        assert req.model == "gpt-6-luna"
 
     def test_custom_vendor_and_model(self):
-        req = ValidateKeyRequest(api_key="key", vendor="anthropic", model="claude-sonnet-4-5-20250929")
+        req = ValidateKeyRequest(api_key="key", vendor="anthropic", model="claude-sonnet-5-6")
         assert req.vendor == "anthropic"
-        assert req.model == "claude-sonnet-4-5-20250929"
+        assert req.model == "claude-sonnet-5-6"
 
 
 class TestValidateApiKeyEndpoint:
@@ -117,10 +117,12 @@ class TestValidateApiKeyEndpoint:
         # The validation call is bounded like every other provider call, so a
         # bad endpoint cannot hang the route (and with it every open stream).
         mock_completion.assert_called_once_with(
-            model="openai/gpt-3.5-turbo",
+            model="openai/gpt-6-luna",
             messages=[{"role": "user", "content": "test"}],
-            max_tokens=1,
+            max_tokens=4000,
             api_key="sk-validkey123456",
+            drop_params=True,
+            reasoning_effort="low",
             # One bounded attempt via the shared helper: a 401 is the
             # probe's answer, so library retries stay off.
             **Config.llm_call_bounds(),
@@ -175,8 +177,10 @@ class TestValidateApiKeyEndpoint:
         mock_completion.assert_called_once_with(
             model="gemini/gemini-pro",
             messages=[{"role": "user", "content": "test"}],
-            max_tokens=1,
+            max_tokens=4000,
             api_key="AIzaSyTest123456",
+            drop_params=True,
+            reasoning_effort="low",
             # One bounded attempt via the shared helper: a 401 is the
             # probe's answer, so library retries stay off.
             **Config.llm_call_bounds(),

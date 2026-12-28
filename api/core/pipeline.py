@@ -162,7 +162,7 @@ def validate_custom_model(custom_model: Optional[str]) -> None:
     parts = custom_model.split("/", 1)
     if len(parts) != 2 or not parts[0] or not parts[1]:
         raise InvalidArgumentError(
-            "Invalid model format. Expected 'vendor/model' (e.g. 'openai/gpt-4.1')"
+            "Invalid model format. Expected 'vendor/model' (e.g. 'openai/gpt-6.2-sol')"
         )
     if parts[0] not in SUPPORTED_VENDORS:
         raise InvalidArgumentError(
