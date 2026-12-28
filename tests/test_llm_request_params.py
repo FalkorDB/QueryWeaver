@@ -120,6 +120,7 @@ def test_newer_claude_models_get_no_sampling_settings(model):
     "azure/my-deployment",
     "openai/gpt-5.2-pro",
     "ollama/llama3.1",
+    "ollama/gpt-6.2-sol",  # a local model that shares a default's name
 ])
 def test_effort_is_not_sent_to_models_we_have_not_checked(model):
     """Some reject any effort, and GPT-5.2 Pro rejects ``low``."""

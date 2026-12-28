@@ -174,7 +174,7 @@ def compatible_args(args: Dict[str, Any], effort: str) -> Dict[str, Any]:
         args.pop("top_p", None)
         if not _CLAUDE_WITH_TEMPERATURE.search(model):
             args.pop("temperature", None)
-    if model.split("/", 1)[-1] in DEFAULT_COMPLETION_MODELS:
+    if model in DEFAULT_COMPLETION_MODELS:
         args["reasoning_effort"] = effort
     return args
 
