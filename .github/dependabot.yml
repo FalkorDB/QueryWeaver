@@ -5,16 +5,29 @@
 
 version: 2
 updates:
+  # Grouped, so a week's updates come as one pull request rather than one per
+  # dependency: each pull request runs the whole CI matrix.
   - package-ecosystem: "github-actions"
     directory: "/"
     target-branch: "staging"
     schedule:
       interval: "weekly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
   - package-ecosystem: "uv"
     directory: "/"
     target-branch: "staging"
     schedule:
       interval: "weekly"
+    # Majors stay one pull request each, so a breaking release can be held or
+    # reviewed on its own.
+    groups:
+      uv-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: "npm"
     directory: "/app"
     target-branch: "staging"
