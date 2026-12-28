@@ -12,6 +12,7 @@ import pytest
 from litellm.types.utils import CallTypes
 from litellm.utils import return_raw_request
 from graphiti_core.driver.falkordb_driver import FalkorDriver
+from graphiti_core.llm_client.config import ModelSize
 from graphiti_core.prompts.models import Message
 from graphiti_core.search.search_config import SearchResults
 from pydantic import BaseModel
@@ -195,6 +196,29 @@ def test_memory_asks_azure_for_an_effort_the_model_accepts(model, effort):
     sent = azure.responses.parse.call_args.kwargs
     assert sent["model"] == model
     assert sent.get("reasoning") == effort
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("size", ModelSize)
+def test_memory_on_openai_uses_an_effort_its_model_accepts(size, monkeypatch):
+    """Graphiti picks both the model and the effort here, so an upgrade could change them."""
+    class Reply(BaseModel):
+        """Minimal structured reply."""
+        text: str
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(graphiti_tool.Config, "AZURE_FLAG", False)
+    monkeypatch.setattr(graphiti_tool.Config, "LLM_PROVIDER", "openai")
+    client = graphiti_tool.create_graphiti_client(MagicMock(spec=FalkorDriver)).llm_client
+    client.client = MagicMock()
+    client.client.responses.parse = AsyncMock(return_value=MagicMock(output_text='{"text": "ok"}'))
+
+    asyncio.run(client.generate_response(
+        [Message(role="user", content="hi")], response_model=Reply, model_size=size))
+    sent = client.client.responses.parse.call_args.kwargs
+    accepted = litellm.model_cost[sent["model"]][f"supports_{sent['reasoning']['effort']}_reasoning_effort"]
+    assert accepted, f"{sent['model']} rejects effort {sent['reasoning']['effort']}"
+    assert "temperature" not in sent
 
 
 @pytest.mark.unit
