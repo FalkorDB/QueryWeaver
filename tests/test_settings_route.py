@@ -148,6 +148,18 @@ class TestValidateApiKeyEndpoint:
         assert mock_completion.call_args.kwargs["model"] == f"{vendor}/{default}"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["gpt-5.2-pro", "ft:gpt-4o-mini-2024-07-18:org::abc"])
+    @patch('api.routes.settings.completion')
+    async def test_a_chosen_model_is_not_sent_an_effort(self, mock_completion, model, mock_request):
+        mock_completion.return_value = MagicMock(choices=[MagicMock()])
+
+        data = ValidateKeyRequest(api_key="sk-validkey123456", vendor="openai", model=model)
+        await validate_api_key.__wrapped__(mock_request, data)
+
+        assert mock_completion.call_args.kwargs["model"] == f"openai/{model}"
+        assert "reasoning_effort" not in mock_completion.call_args.kwargs
+
+    @pytest.mark.asyncio
     @patch('api.routes.settings.completion')
     async def test_auth_error_returns_401(self, mock_completion, mock_request):
         mock_completion.side_effect = Exception("AuthenticationError: invalid api key")
@@ -199,7 +211,6 @@ class TestValidateApiKeyEndpoint:
             max_tokens=4000,
             api_key="AIzaSyTest123456",
             drop_params=True,
-            reasoning_effort="low",
             # One bounded attempt via the shared helper: a 401 is the
             # probe's answer, so library retries stay off.
             **Config.llm_call_bounds(),

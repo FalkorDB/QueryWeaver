@@ -9,7 +9,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List
 
 from litellm import batch_completion, completion
-from api.config import Config
+from api.config import DEFAULT_COMPLETION_MODELS, Config
 
 # Backoff between retryable failures: base doubles per attempt, capped so a
 # late retry cannot sleep away the whole budget. Module-level so tests can
@@ -17,8 +17,9 @@ from api.config import Config
 _RETRY_BACKOFF_SECONDS = 0.5
 _RETRY_BACKOFF_CAP_SECONDS = 8.0
 
-# Claude 3 and 4, on any route (anthropic/, bedrock/, vertex_ai/).
-_OLDER_CLAUDE = re.compile(r"claude-(?:[34]\b|(?:haiku|sonnet|opus)-4\b)")
+# Claude 3 to 4.6, on any route (anthropic/, bedrock/, vertex_ai/).
+_CLAUDE_WITH_TEMPERATURE = re.compile(
+    r"claude-(?:[34]\b|(?:haiku|sonnet|opus)-4\b(?![.-](?:[7-9]|1\d)\b))")
 
 
 def _log_success(label: str, model: str, attempt: int, attempts: int,
@@ -153,22 +154,27 @@ def _attempt(base_args: Dict[str, Any], remaining: float, overrides: Dict[str, A
     })
 
 
-def reasoning_args(model: str, effort: str) -> Dict[str, Any]:
-    """Provider kwargs that make one call valid on reasoning and older models.
+def compatible_args(args: Dict[str, Any], effort: str) -> Dict[str, Any]:
+    """Return completion kwargs *args*, adjusted to what their model accepts.
 
-    Reasoning models take an effort level and reject the sampling settings the
-    agents send (``temperature``, ``top_p``); older models are the reverse.
-    ``drop_params`` has LiteLLM leave out whatever *model* does not accept. It
-    is passed per call because the global flag would also change LiteLLM for an
-    application that embeds the SDK.
+    LiteLLM can drop unsupported settings (``drop_params``), but it goes by model
+    data that may be missing or out of date: it falls back to a bundled copy, and
+    knows nothing about fine-tunes or proxies. So what would fail a request is
+    decided here, and ``drop_params`` only covers the rest. It is passed per call
+    because the global flag would also change LiteLLM for an application that
+    embeds the SDK.
 
-    Ollama is skipped: LiteLLM turns an effort into ``think: true`` for every
-    local model, including those that cannot think. Older Claude models are
-    skipped too: an effort turns their thinking on, and Anthropic then rejects
-    any temperature but 1.
+    ``effort`` is sent only to QueryWeaver's default models, which are known to
+    accept ``low`` and ``medium``. Any other model uses its provider's default.
     """
-    args: Dict[str, Any] = {"drop_params": True}
-    if not model.startswith(("ollama/", "ollama_chat/")) and not _OLDER_CLAUDE.search(model):
+    args = {**args, "drop_params": True}
+    model = args["model"]
+    if "claude" in model:
+        # Older models reject top_p next to a temperature; newer ones reject both.
+        args.pop("top_p", None)
+        if not _CLAUDE_WITH_TEMPERATURE.search(model):
+            args.pop("temperature", None)
+    if model.split("/", 1)[-1] in DEFAULT_COMPLETION_MODELS:
         args["reasoning_effort"] = effort
     return args
 
@@ -186,7 +192,7 @@ def run_completion(messages: List[Dict[str, str]],  # pylint: disable=too-many-l
     left no trace of how long it ran. ``label`` names the caller in those log
     lines and is not forwarded to the provider.
 
-    ``effort`` is how hard a reasoning model thinks. Most steps classify or
+    ``effort`` is how hard a default model thinks. Most steps classify or
     rephrase, so the default is ``low``; the steps that write SQL raise it.
     Thinking is billed as output and counts against ``max_tokens``, so a caller
     setting ``max_tokens`` must leave room for it.
@@ -196,15 +202,12 @@ def run_completion(messages: List[Dict[str, str]],  # pylint: disable=too-many-l
 
     Returns the content string from the first choice.
     """
-    base_args = {
+    base_args = compatible_args({
         "model": custom_model if custom_model else Config.COMPLETION_MODEL,
         "messages": messages,
         "top_p": 1,
-    }
-    if _OLDER_CLAUDE.search(base_args["model"]):
-        # Anthropic rejects top_p and temperature in the same request.
-        del base_args["top_p"]
-    base_args.update(reasoning_args(base_args["model"], effort))
+        **kwargs,
+    }, effort)
     if custom_api_key:
         base_args["api_key"] = custom_api_key
 
@@ -234,7 +237,7 @@ def run_completion(messages: List[Dict[str, str]],  # pylint: disable=too-many-l
         # budget.
         started = time.monotonic()
         try:
-            result = _attempt(base_args, remaining, kwargs)
+            result = _attempt(base_args, remaining, overrides)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             last_error = exc
             _log_failure(label, base_args["model"], f"{attempt}/{attempts}",
@@ -302,8 +305,7 @@ def run_batch_completion(messages_list: List[List[Dict[str, str]]], *,
 
         started = time.monotonic()
         batch = batch_completion(**{
-            **reasoning_args(base_args["model"], "low"),
-            **base_args,
+            **compatible_args(base_args, "low"),
             "messages": [messages_list[i] for i in pending],
             **Config.llm_call_bounds(timeout=remaining),
         })

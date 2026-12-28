@@ -130,6 +130,12 @@ _PROVIDERS = (
 _FALLBACK = _Provider("azure", None, "gpt-6.2-sol", "text-embedding-ada-002")
 
 
+# Bare names. Each has been checked to accept "low" and "medium" reasoning effort,
+# which the agents send to these models only.
+DEFAULT_COMPLETION_MODELS = frozenset(
+    p.completion for p in (*_PROVIDERS, _FALLBACK) if p.completion)
+
+
 def default_completion_model(vendor: str) -> str | None:
     """Return *vendor*'s default completion model as a bare name, if it has one."""
     return next((p.completion for p in _PROVIDERS if p.name == vendor), None)

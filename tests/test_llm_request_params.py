@@ -75,6 +75,14 @@ def test_ollama_models_are_not_asked_to_think():
     assert body["options"]["temperature"] == 0
 
 
+def _single_and_batch(model: str) -> tuple[dict, dict]:
+    """Return what a single and a batch call hand to LiteLLM for *model*."""
+    with patch("api.utils.Config.COMPLETION_MODEL", model):
+        batch = _captured(
+            lambda: create_combined_description({"t": {"description": "", "columns": {}}}), "batch_completion")
+    return _captured(lambda: run_completion(MESSAGES, model, temperature=0)), batch
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("model", [
     "anthropic/claude-haiku-4-5",
@@ -86,13 +94,37 @@ def test_ollama_models_are_not_asked_to_think():
 ])
 def test_older_claude_models_get_only_a_temperature(model):
     """Anthropic rejects thinking or ``top_p`` alongside the temperature callers send."""
-    with patch("api.utils.Config.COMPLETION_MODEL", model):
-        batch = _captured(
-            lambda: create_combined_description({"t": {"description": "", "columns": {}}}), "batch_completion")
-    single = _captured(lambda: run_completion(MESSAGES, model, temperature=0))
-    for kwargs in (batch, single):
+    for kwargs in _single_and_batch(model):
         assert kwargs["temperature"] == 0
         assert not {"reasoning_effort", "top_p"} & kwargs.keys()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("model", [
+    "anthropic/claude-sonnet-5-6",
+    "anthropic/claude-opus-5-6",
+    "anthropic/claude-opus-4-7",
+    "vertex_ai/claude-sonnet-5-6",
+    "anthropic/claude-not-released-yet",
+])
+def test_newer_claude_models_get_no_sampling_settings(model):
+    """Removed here, because LiteLLM only does it for models its data covers."""
+    for kwargs in _single_and_batch(model):
+        assert not {"temperature", "top_p"} & kwargs.keys()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("model", [
+    "openai/ft:gpt-4o-mini-2024-07-18:org::abc",
+    "openai/my-proxy-model",
+    "azure/my-deployment",
+    "openai/gpt-5.2-pro",
+    "ollama/llama3.1",
+])
+def test_effort_is_not_sent_to_models_we_have_not_checked(model):
+    """Some reject any effort, and GPT-5.2 Pro rejects ``low``."""
+    for kwargs in _single_and_batch(model):
+        assert "reasoning_effort" not in kwargs
 
 
 @pytest.mark.unit
@@ -104,7 +136,7 @@ def test_the_request_an_older_claude_model_receives():
 
 @pytest.mark.unit
 def test_writing_sql_gets_more_effort_than_other_steps():
-    analysis = _captured(lambda: AnalysisAgent([], [], None, "openai/m").get_analysis("q", [], "db"))
+    analysis = _captured(lambda: AnalysisAgent([], [], None, DEFAULTS["openai"]).get_analysis("q", [], "db"))
     # Pinned: this one reads the configured default, which may be an Ollama model.
     with patch("api.utils.Config.COMPLETION_MODEL", DEFAULTS["openai"]):
         description = _captured(lambda: generate_db_description("db", ["t"]))

@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from litellm import completion
 
-from api.agents.utils import reasoning_args
+from api.agents.utils import compatible_args
 from api.config import Config, default_completion_model
 from api.auth.user_management import token_required
 from api.routes.tokens import UNAUTHORIZED_RESPONSE
@@ -87,13 +87,14 @@ async def validate_api_key(request: Request, data: ValidateKeyRequest):  # pylin
         test_response = await asyncio.to_thread(
             functools.partial(
                 completion,
-                model=full_model_name,
-                messages=[{"role": "user", "content": "test"}],
-                # A reasoning model thinks before it answers and may fail
-                # outright when the limit leaves no room for that.
-                max_tokens=4000,
-                api_key=api_key,
-                **reasoning_args(full_model_name, "low"),
+                **compatible_args({
+                    "model": full_model_name,
+                    "messages": [{"role": "user", "content": "test"}],
+                    # A reasoning model thinks before it answers and may fail
+                    # outright when the limit leaves no room for that.
+                    "max_tokens": 4000,
+                    "api_key": api_key,
+                }, "low"),
                 # One bounded attempt, retries off: a key-validation probe
                 # wants the provider's verdict, and a 401 is that verdict -
                 # replaying it would only delay the answer.
