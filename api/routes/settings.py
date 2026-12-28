@@ -25,7 +25,7 @@ class ValidateKeyRequest(BaseModel):
     """Request model for API key validation."""
     api_key: str
     vendor: str = "openai"
-    model: str = "gpt-6-luna"
+    model: str = "gpt-6.2-sol"
 
 
 @settings_router.post("/validate-api-key", responses={401: UNAUTHORIZED_RESPONSE})

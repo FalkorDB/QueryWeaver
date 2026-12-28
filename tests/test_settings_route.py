@@ -2,7 +2,7 @@
 
 from unittest.mock import patch, MagicMock
 
-from api.config import Config
+from api.config import _PROVIDERS, Config
 
 import pytest
 
@@ -34,7 +34,8 @@ class TestValidateKeyRequest:
     def test_defaults(self):
         req = ValidateKeyRequest(api_key="sk-test123456")
         assert req.vendor == "openai"
-        assert req.model == "gpt-6-luna"
+        # What the app itself runs when a key arrives without a model.
+        assert req.model == next(p.completion for p in _PROVIDERS if p.name == "openai")
 
     def test_custom_vendor_and_model(self):
         req = ValidateKeyRequest(api_key="key", vendor="anthropic", model="claude-sonnet-5-6")
@@ -117,7 +118,7 @@ class TestValidateApiKeyEndpoint:
         # The validation call is bounded like every other provider call, so a
         # bad endpoint cannot hang the route (and with it every open stream).
         mock_completion.assert_called_once_with(
-            model="openai/gpt-6-luna",
+            model="openai/gpt-6.2-sol",
             messages=[{"role": "user", "content": "test"}],
             max_tokens=4000,
             api_key="sk-validkey123456",
