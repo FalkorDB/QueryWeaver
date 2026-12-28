@@ -25,7 +25,7 @@ classifiers = [
 # level; schema_loader/text2sql/graph use pydantic), so they must be core,
 # not optional. redis is provided transitively by falkordb.
 dependencies = [
-    "litellm>=1.83.0",
+    "litellm>=1.112.2",
     # [hiredis]: C reply parser for server replies (needs falkordb>=1.8)
     "falkordb[hiredis]>=1.8.0,<1.9.0",
     "psycopg2-binary~=2.9.12",
@@ -42,7 +42,7 @@ dependencies = [
 # queries are run with use_memory=True. Lazily imported by the SDK.
 memory = [
     "openai>=2.41.0",
-    "graphiti-core>=0.29.1",
+    "graphiti-core>=0.32.1",
 ]
 
 # Server dependencies (FastAPI, auth, etc.). Used to run the full app from a
@@ -55,7 +55,7 @@ server = [
     "python-multipart~=0.0.32",
     "jinja2~=3.1.4",
     "fastmcp>=3.4.4,<5.0.0",
-    "graphiti-core>=0.29.1",
+    "graphiti-core>=0.32.1",
     "snowflake-connector-python>=5.0,<5.4",
     "aiohttp>=3.14.0",
 ]

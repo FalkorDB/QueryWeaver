@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -15,6 +16,9 @@ from api.config import Config
 # shrink it.
 _RETRY_BACKOFF_SECONDS = 0.5
 _RETRY_BACKOFF_CAP_SECONDS = 8.0
+
+# Claude 3 and 4, on any route (anthropic/, bedrock/, vertex_ai/).
+_OLDER_CLAUDE = re.compile(r"claude-(?:[34]\b|(?:haiku|sonnet|opus)-4\b)")
 
 
 def _log_success(label: str, model: str, attempt: int, attempts: int,
@@ -159,10 +163,12 @@ def reasoning_args(model: str, effort: str) -> Dict[str, Any]:
     application that embeds the SDK.
 
     Ollama is skipped: LiteLLM turns an effort into ``think: true`` for every
-    local model, including those that cannot think.
+    local model, including those that cannot think. Older Claude models are
+    skipped too: an effort turns their thinking on, and Anthropic then rejects
+    any temperature but 1.
     """
     args: Dict[str, Any] = {"drop_params": True}
-    if not model.startswith(("ollama/", "ollama_chat/")):
+    if not model.startswith(("ollama/", "ollama_chat/")) and not _OLDER_CLAUDE.search(model):
         args["reasoning_effort"] = effort
     return args
 

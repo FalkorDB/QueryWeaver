@@ -4,16 +4,20 @@ The provider call is captured and handed to LiteLLM's own request builder, so
 these fail if a default model would reject what the agents send.
 """
 
-from unittest.mock import MagicMock, patch
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import litellm
 import pytest
 from litellm.types.utils import CallTypes
 from litellm.utils import return_raw_request
+from graphiti_core.prompts.models import Message
+from pydantic import BaseModel
 
 from api.agents.analysis_agent import AnalysisAgent
 from api.agents.utils import run_completion
 from api.config import _FALLBACK, _PROVIDERS
+from api.memory import graphiti_tool
 from api.utils import create_combined_description, generate_db_description
 
 DEFAULTS = {p.name: f"{p.name}/{p.completion}" for p in (*_PROVIDERS, _FALLBACK) if p.completion}
@@ -69,6 +73,33 @@ def test_ollama_models_are_not_asked_to_think():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("model", [
+    "anthropic/claude-haiku-4-5",
+    "anthropic/claude-sonnet-4-5-20250929",
+    "anthropic/claude-sonnet-4-6",
+    "anthropic/claude-3-7-sonnet-20250219",
+    "vertex_ai/claude-haiku-4-5@20251001",
+    "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+])
+def test_older_claude_models_do_not_think(model):
+    """Anthropic rejects their thinking alongside the temperature callers send."""
+    with patch("api.utils.Config.COMPLETION_MODEL", model):
+        batch = _captured(
+            lambda: create_combined_description({"t": {"description": "", "columns": {}}}), "batch_completion")
+    single = _captured(lambda: run_completion(MESSAGES, model, temperature=0))
+    for kwargs in (batch, single):
+        assert kwargs["temperature"] == 0
+        assert "reasoning_effort" not in kwargs
+
+
+@pytest.mark.unit
+def test_an_older_claude_model_is_sent_no_thinking_block():
+    body = _wire_body(_captured(lambda: run_completion(MESSAGES, "anthropic/claude-haiku-4-5", temperature=0)))
+    assert body["temperature"] == 0
+    assert not {"thinking", "output_config"} & body.keys()
+
+
+@pytest.mark.unit
 def test_writing_sql_gets_more_effort_than_other_steps():
     analysis = _captured(lambda: AnalysisAgent([], [], None, "openai/m").get_analysis("q", [], "db"))
     # Pinned: this one reads the configured default, which may be an Ollama model.
@@ -92,3 +123,29 @@ def test_descriptions_leave_room_for_text_after_thinking(model):
 @pytest.mark.unit
 def test_litellm_is_not_reconfigured_for_the_host_application():
     assert not litellm.drop_params
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("model, effort", [
+    (_FALLBACK.completion, {"effort": "low"}),
+    ("gpt-4.1", None),
+])
+def test_memory_asks_azure_for_an_effort_the_model_accepts(model, effort):
+    """Graphiti has its own client, so ``reasoning_args`` does not reach it."""
+    class Reply(BaseModel):
+        """Minimal structured reply."""
+        text: str
+
+    azure = MagicMock()
+    azure.responses.parse = AsyncMock(return_value=MagicMock(output_text='{"text": "ok"}'))
+    config = MagicMock(llm_deployment=model, small_model_deployment="gpt-6-luna", embedding_deployment="e")
+    with patch.object(graphiti_tool, "get_azure_openai_clients", return_value=(azure, MagicMock(), config)), \
+            patch.object(graphiti_tool.Config, "AZURE_FLAG", True), \
+            patch.object(graphiti_tool, "Graphiti") as graphiti:
+        graphiti_tool.create_graphiti_client(MagicMock())
+    client = graphiti.call_args.kwargs["llm_client"]
+
+    asyncio.run(client.generate_response([Message(role="user", content="hi")], response_model=Reply))
+    sent = azure.responses.parse.call_args.kwargs
+    assert sent["model"] == model
+    assert sent.get("reasoning") == effort

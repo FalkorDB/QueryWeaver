@@ -834,7 +834,13 @@ def create_graphiti_client(falkor_driver: FalkorDriver) -> Graphiti:
 
         graphiti_client = Graphiti(
             graph_driver=falkor_driver,
-            llm_client=OpenAIClient(config=azure_llm_config, client=llm_client_azure),
+            llm_client=OpenAIClient(
+                config=azure_llm_config,
+                client=llm_client_azure,
+                # Graphiti's default asks GPT-6 models for effort "none", which
+                # gpt-6.2-sol rejects. Older models are sent no effort at all.
+                reasoning="low",
+            ),
             embedder=OpenAIEmbedder(
                 config=OpenAIEmbedderConfig(
                     embedding_model=config.embedding_deployment,
