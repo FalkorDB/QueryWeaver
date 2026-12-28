@@ -59,8 +59,8 @@ jobs:
     # Without this a hung suite holds the runner for GitHub's six hour default.
     timeout-minutes: 30
     # One run per FalkorDB line QueryWeaver supports: the newest 4.x, the newest
-    # 6.x and `latest`, as resolved by the falkordb-versions job (`latest` only
-    # on a pull request).
+    # 6.x and `latest`, as resolved by the falkordb-versions job.
+    # A pull request tests only `latest`; a push tests all three.
     strategy:
       fail-fast: false
       matrix:

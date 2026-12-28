@@ -62,8 +62,8 @@ jobs:
 
     needs: falkordb-versions
     # Same FalkorDB versions as tests.yml: the newest 4.x, the newest 6.x and
-    # `latest`, as resolved by the falkordb-versions job (`latest` only on a
-    # pull request).
+    # `latest`, as resolved by the falkordb-versions job.
+    # A pull request tests only `latest`; a push tests all three.
     strategy:
       fail-fast: false
       matrix:
