@@ -84,22 +84,22 @@ def test_ollama_models_are_not_asked_to_think():
     "vertex_ai/claude-haiku-4-5@20251001",
     "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
 ])
-def test_older_claude_models_do_not_think(model):
-    """Anthropic rejects their thinking alongside the temperature callers send."""
+def test_older_claude_models_get_only_a_temperature(model):
+    """Anthropic rejects thinking or ``top_p`` alongside the temperature callers send."""
     with patch("api.utils.Config.COMPLETION_MODEL", model):
         batch = _captured(
             lambda: create_combined_description({"t": {"description": "", "columns": {}}}), "batch_completion")
     single = _captured(lambda: run_completion(MESSAGES, model, temperature=0))
     for kwargs in (batch, single):
         assert kwargs["temperature"] == 0
-        assert "reasoning_effort" not in kwargs
+        assert not {"reasoning_effort", "top_p"} & kwargs.keys()
 
 
 @pytest.mark.unit
-def test_an_older_claude_model_is_sent_no_thinking_block():
+def test_the_request_an_older_claude_model_receives():
     body = _wire_body(_captured(lambda: run_completion(MESSAGES, "anthropic/claude-haiku-4-5", temperature=0)))
     assert body["temperature"] == 0
-    assert not {"thinking", "output_config"} & body.keys()
+    assert not {"thinking", "output_config", "top_p"} & body.keys()
 
 
 @pytest.mark.unit

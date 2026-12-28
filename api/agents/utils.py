@@ -201,6 +201,9 @@ def run_completion(messages: List[Dict[str, str]],  # pylint: disable=too-many-l
         "messages": messages,
         "top_p": 1,
     }
+    if _OLDER_CLAUDE.search(base_args["model"]):
+        # Anthropic rejects top_p and temperature in the same request.
+        del base_args["top_p"]
     base_args.update(reasoning_args(base_args["model"], effort))
     if custom_api_key:
         base_args["api_key"] = custom_api_key
