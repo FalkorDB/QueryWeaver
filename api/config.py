@@ -130,6 +130,11 @@ _PROVIDERS = (
 _FALLBACK = _Provider("azure", None, "gpt-6.2-sol", "text-embedding-ada-002")
 
 
+def default_completion_model(vendor: str) -> str | None:
+    """Return *vendor*'s default completion model as a bare name, if it has one."""
+    return next((p.completion for p in _PROVIDERS if p.name == vendor), None)
+
+
 def _select_provider(env: Mapping[str, str]) -> _Provider:
     for provider in _PROVIDERS:
         if env.get(provider.selected_by):

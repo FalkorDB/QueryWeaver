@@ -34,8 +34,7 @@ class TestValidateKeyRequest:
     def test_defaults(self):
         req = ValidateKeyRequest(api_key="sk-test123456")
         assert req.vendor == "openai"
-        # What the app itself runs when a key arrives without a model.
-        assert req.model == next(p.completion for p in _PROVIDERS if p.name == "openai")
+        assert req.model is None
 
     def test_custom_vendor_and_model(self):
         req = ValidateKeyRequest(api_key="key", vendor="anthropic", model="claude-sonnet-5-6")
@@ -128,6 +127,25 @@ class TestValidateApiKeyEndpoint:
             # probe's answer, so library retries stay off.
             **Config.llm_call_bounds(),
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("vendor, api_key", [
+        ("openai", "sk-validkey123456"),
+        ("anthropic", "sk-ant-validkey123456"),
+        ("gemini", "AIzaSyTest123456"),
+        ("cohere", "validkey123456"),
+    ])
+    @patch('api.routes.settings.completion')
+    async def test_a_key_without_a_model_is_tried_on_the_vendors_default(
+            self, mock_completion, vendor, api_key, mock_request):
+        mock_completion.return_value = MagicMock(choices=[MagicMock()])
+
+        data = ValidateKeyRequest(api_key=api_key, vendor=vendor)
+        response = await validate_api_key.__wrapped__(mock_request, data)
+
+        assert response.status_code == 200
+        default = next(p.completion for p in _PROVIDERS if p.name == vendor)
+        assert mock_completion.call_args.kwargs["model"] == f"{vendor}/{default}"
 
     @pytest.mark.asyncio
     @patch('api.routes.settings.completion')

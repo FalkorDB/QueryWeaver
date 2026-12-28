@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from litellm import completion
 
 from api.agents.utils import reasoning_args
-from api.config import Config
+from api.config import Config, default_completion_model
 from api.auth.user_management import token_required
 from api.routes.tokens import UNAUTHORIZED_RESPONSE
 
@@ -25,7 +25,7 @@ class ValidateKeyRequest(BaseModel):
     """Request model for API key validation."""
     api_key: str
     vendor: str = "openai"
-    model: str = "gpt-6.2-sol"
+    model: str | None = None  # None: the vendor's default
 
 
 @settings_router.post("/validate-api-key", responses={401: UNAUTHORIZED_RESPONSE})
@@ -54,6 +54,9 @@ async def validate_api_key(request: Request, data: ValidateKeyRequest):  # pylin
             content={"valid": False, "error": f"Unsupported vendor for key validation. Supported: {allowed}"},
             status_code=400
         )
+
+    if model is None:
+        model = default_completion_model(vendor)
 
     # Validate model is not empty
     if not model or not model.strip():
