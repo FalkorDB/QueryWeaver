@@ -227,7 +227,6 @@ IMPORTANT:
                 label=f"healer.attempt{attempt + 1}",
                 effort="medium",
                 temperature=0.1,
-                max_tokens=8000  # covers the model's thinking as well as the SQL
             )
             self.messages.append({"role": "assistant", "content": content})
             

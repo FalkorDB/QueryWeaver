@@ -17,6 +17,7 @@ from graphiti_core.search.search_config import SearchResults
 from pydantic import BaseModel
 
 from api.agents.analysis_agent import AnalysisAgent
+from api.agents.healer_agent import HealerAgent
 from api.agents.utils import run_completion
 from api.config import _FALLBACK, _PROVIDERS
 from api.memory import graphiti_tool
@@ -120,6 +121,16 @@ def test_descriptions_leave_room_for_text_after_thinking(model):
     kwargs["messages"] = kwargs["messages"][0]
     thinking = _wire_body(kwargs).get("thinking", {}).get("token_budget", 0)
     assert kwargs["max_tokens"] - thinking >= 1000
+    assert kwargs["max_tokens"] <= 4096, "older models reject more than this"
+
+
+@pytest.mark.unit
+def test_healing_sets_no_output_limit():
+    """No fixed limit suits both a thinking model and one that stops at 4096."""
+    with patch("api.agents.utils.Config.COMPLETION_MODEL", DEFAULTS["openai"]):
+        kwargs = _captured(lambda: HealerAgent().heal_and_execute("SELECT 1", "error", lambda sql: []))
+    assert "max_tokens" not in kwargs
+    assert kwargs["reasoning_effort"] == "medium"
 
 
 @pytest.mark.unit
