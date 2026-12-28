@@ -71,7 +71,9 @@ def test_ollama_models_are_not_asked_to_think():
 @pytest.mark.unit
 def test_writing_sql_gets_more_effort_than_other_steps():
     analysis = _captured(lambda: AnalysisAgent([], [], None, "openai/m").get_analysis("q", [], "db"))
-    description = _captured(lambda: generate_db_description("db", ["t"]))
+    # Pinned: this one reads the configured default, which may be an Ollama model.
+    with patch("api.utils.Config.COMPLETION_MODEL", DEFAULTS["openai"]):
+        description = _captured(lambda: generate_db_description("db", ["t"]))
     assert (analysis["reasoning_effort"], description["reasoning_effort"]) == ("medium", "low")
 
 
