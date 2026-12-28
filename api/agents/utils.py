@@ -1,5 +1,6 @@
 """Utility functions for agents."""
 
+import functools
 import json
 import logging
 import time
@@ -7,14 +8,38 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List
 
-from litellm import batch_completion, completion
+from litellm import batch_completion, completion, get_llm_provider
 from api.config import Config
+from api.agents.errors import EmptyCompletionError
 
 # Backoff between retryable failures: base doubles per attempt, capped so a
 # late retry cannot sleep away the whole budget. Module-level so tests can
 # shrink it.
 _RETRY_BACKOFF_SECONDS = 0.5
 _RETRY_BACKOFF_CAP_SECONDS = 8.0
+
+
+@functools.lru_cache(maxsize=64)
+def _claude_model(model: str) -> str | None:
+    """The Claude model LiteLLM will call for *model*, or ``None`` if it is not one.
+
+    Decided from where LiteLLM routes the name, not from an ``anthropic/``
+    prefix: ``COMPLETION_MODEL`` is used verbatim, and a bare
+    ``claude-sonnet-5-5`` goes to Anthropic just the same, while ``bedrock/``,
+    ``vertex_ai/`` and ``azure_ai/`` reach the same models with the same
+    sampling limits. Treating a model as Claude when it is not only leaves out
+    ``top_p=1``, which is the default anyway, so the test leans wide: the
+    provider is Anthropic, or the routed name is a Claude one.
+    """
+    try:
+        name, provider, _, _ = get_llm_provider(model)
+    except Exception:  # pylint: disable=broad-exception-caught
+        # LiteLLM cannot route it, so the call fails on its own with a clearer
+        # error than anything decided here.
+        return None
+    if provider == "anthropic" or "claude" in name.lower():
+        return name
+    return None
 
 
 def _log_success(label: str, model: str, attempt: int, attempts: int,
@@ -41,7 +66,13 @@ def _retryable(exc: Exception) -> bool:
     on a replay; everything else (400, 401, 403, 404, ...) describes the
     request itself, so a retry would replay the same failure — a bad API key
     does not become valid by asking twice.
+
+    An :class:`EmptyCompletionError` is a 200 the provider meant: a refusal,
+    or ``max_tokens`` spent before any text. Asking the same thing again
+    within the same limit gets the same answer, so it is not retried either.
     """
+    if isinstance(exc, EmptyCompletionError):
+        return False
     status_code = getattr(exc, "status_code", None)
     if status_code is None:
         return True
@@ -135,6 +166,63 @@ def _log_failure(label: str, model: str, attempt: str, *,
     )
 
 
+def _empty_completion(response: Any, *, model: str,
+                      label: str) -> EmptyCompletionError | None:
+    """Why *response* holds no usable answer, or ``None`` when it does.
+
+    A refusal is reported by LiteLLM as ``finish_reason="content_filter"``
+    (Anthropic's ``refusal`` stop reason, Gemini's safety stops) or as a
+    ``message.refusal`` (OpenAI structured outputs); any text that came with it
+    is not an answer. Otherwise only missing or blank text counts: a reply cut
+    short by ``max_tokens`` that still carries text is returned as it is.
+    """
+    if not getattr(response, "choices", None):
+        return EmptyCompletionError(EmptyCompletionError.EMPTY, model=model,
+                                    label=label)
+    choice = response.choices[0]
+    finish_reason = getattr(choice, "finish_reason", None)
+    message = getattr(choice, "message", None)
+    content = getattr(message, "content", None)
+    if finish_reason == "content_filter" or getattr(message, "refusal", None):
+        reason = EmptyCompletionError.REFUSED
+    elif not content or (isinstance(content, str) and not content.strip()):
+        reason = (EmptyCompletionError.TRUNCATED if finish_reason == "length"
+                  else EmptyCompletionError.EMPTY)
+    else:
+        return None
+    return EmptyCompletionError(reason, finish_reason=finish_reason,
+                                model=model, label=label)
+
+
+def _raise_if_empty(response: Any, label: str, model: str, attempt: str,
+                    elapsed: float) -> None:
+    """Raise :class:`EmptyCompletionError` when *response* holds no answer.
+
+    Raised at once rather than retried: it is a 200 the provider meant (see
+    ``_retryable``).
+    """
+    empty = _empty_completion(response, model=model, label=label)
+    if empty is None:
+        return
+    logging.warning(
+        "llm_call label=%s model=%s attempt=%s duration=%.2fs "
+        "outcome=%s finish_reason=%s",
+        label, model, attempt, elapsed, empty.reason, empty.finish_reason,
+    )
+    raise empty
+
+
+def _log_unusable(label: str, model: str, attempt: str, answers: List[Any]) -> None:
+    """Record batch answers that came back with no usable text, if any did."""
+    empty = [a for a in answers if isinstance(a, EmptyCompletionError)]
+    if empty:
+        logging.warning(
+            "llm_call label=%s model=%s attempt=%s %d answer(s) unusable: %s",
+            label, model, attempt, len(empty),
+            ", ".join(sorted({f"{e.reason}/{e.finish_reason}" for e in empty})),
+        )
+
+
 def _attempt(base_args: Dict[str, Any], remaining: float, overrides: Dict[str, Any]):
     """Issue one provider request bounded by *remaining* seconds.
 
@@ -147,6 +235,20 @@ def _attempt(base_args: Dict[str, Any], remaining: float, overrides: Dict[str, A
         **Config.llm_call_bounds(timeout=remaining),
         **overrides,
     })
+
+
+def _provider_args(model: str) -> Dict[str, Any]:
+    """Request settings that depend on the provider behind *model*.
+
+    Claude rejects ``top_p`` next to ``temperature`` (Sonnet 4.5 and later),
+    and the newest models reject any non-default sampling setting, so for
+    every Claude model — however it is reached, see :func:`_claude_model` —
+    ``top_p`` is left out and LiteLLM is told to drop whatever the model does
+    not accept. Empty for every other model.
+    """
+    if _claude_model(model) is None:
+        return {}
+    return {"drop_params": True}
 
 
 def run_completion(messages: List[Dict[str, str]], custom_model: str | None = None,
@@ -164,13 +266,15 @@ def run_completion(messages: List[Dict[str, str]], custom_model: str | None = No
     A caller may still override the bounds explicitly; doing so is logged so it
     cannot silently weaken the ceiling.
 
-    Returns the content string from the first choice.
+    Returns the content string from the first choice. A reply with no usable
+    text — a refusal, or nothing written before ``max_tokens`` ran out — raises
+    :class:`EmptyCompletionError` instead, and is not retried.
     """
     base_args = {
         "model": custom_model if custom_model else Config.COMPLETION_MODEL,
         "messages": messages,
-        "top_p": 1,
     }
+    base_args.update(_provider_args(base_args["model"]) or {"top_p": 1})
     if custom_api_key:
         base_args["api_key"] = custom_api_key
 
@@ -214,6 +318,8 @@ def run_completion(messages: List[Dict[str, str]], custom_model: str | None = No
                 break  # sleeping would outlive the budget
             continue
 
+        _raise_if_empty(result, label, base_args["model"], f"{attempt}/{attempts}",
+                        time.monotonic() - started)
         _log_success(label, base_args["model"], attempt, attempts,
                      time.monotonic() - started)
         return result.choices[0].message.content
@@ -255,7 +361,10 @@ def run_batch_completion(messages_list: List[List[Dict[str, str]]], *,
 
     Returns a list aligned with *messages_list*; an item that never succeeded
     holds its final exception, which is the contract callers already handle.
+    An item answered with no usable text holds an :class:`EmptyCompletionError`
+    for the same reason, so a refusal's text is never mistaken for an answer.
     """
+    base_args = {**_provider_args(base_args.get("model") or ""), **base_args}
     results: List[Any] = [None] * len(messages_list)
     pending = list(range(len(messages_list)))
     attempts = Config.llm_attempts()
@@ -275,9 +384,15 @@ def run_batch_completion(messages_list: List[List[Dict[str, str]]], *,
 
         retry_slots = []
         for slot, response in zip(pending, batch):
+            if not isinstance(response, Exception):
+                response = _empty_completion(
+                    response, model=base_args.get("model") or "", label=label,
+                ) or response
             results[slot] = response
             if isinstance(response, Exception) and _retryable(response):
                 retry_slots.append(slot)
+        _log_unusable(label, base_args.get("model"), f"{attempt}/{attempts}",
+                      [results[i] for i in pending])
 
         failed = sum(1 for i in pending if isinstance(results[i], Exception))
         logging.info(
