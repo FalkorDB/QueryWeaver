@@ -17,7 +17,11 @@ from api.config import DEFAULT_COMPLETION_MODELS, Config
 _RETRY_BACKOFF_SECONDS = 0.5
 _RETRY_BACKOFF_CAP_SECONDS = 8.0
 
-# Claude 3 to 4.6, on any route (anthropic/, bedrock/, vertex_ai/).
+# A Claude model ID on a route that serves it: claude-*, anthropic/claude-*,
+# vertex_ai/claude-*, azure_ai/claude-*, bedrock/*anthropic.claude-*. A name that
+# only contains "claude", such as an Ollama alias, can be any model.
+_CLAUDE = re.compile(r"(?:^|(?:^|/)(?:anthropic|vertex_ai|azure_ai)/|\banthropic\.)claude-")
+# Claude 3 to 4.6.
 _CLAUDE_WITH_TEMPERATURE = re.compile(
     r"claude-(?:[34]\b|(?:haiku|sonnet|opus)-4\b(?![.-](?:[7-9]|1\d)\b))")
 
@@ -169,7 +173,7 @@ def compatible_args(args: Dict[str, Any], effort: str) -> Dict[str, Any]:
     """
     args = {**args, "drop_params": True}
     model = args["model"]
-    if "claude" in model:
+    if _CLAUDE.search(model):
         # Older models reject top_p next to a temperature; newer ones reject both.
         args.pop("top_p", None)
         if not _CLAUDE_WITH_TEMPERATURE.search(model):

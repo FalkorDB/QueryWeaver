@@ -5,6 +5,7 @@ these fail if a default model would reject what the agents send.
 """
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import litellm
@@ -21,6 +22,7 @@ from api.agents.analysis_agent import AnalysisAgent
 from api.agents.healer_agent import HealerAgent
 from api.agents.utils import run_completion
 from api.config import _FALLBACK, _PROVIDERS
+from api.graph import find
 from api.memory import graphiti_tool
 from api.utils import create_combined_description, generate_db_description
 
@@ -41,7 +43,10 @@ def _wire_body(kwargs: dict) -> dict:
 def _captured(call, target: str = "completion") -> dict:
     """Run *call* with the provider stubbed and return the kwargs it was given."""
     reply = MagicMock()
-    reply.choices[0].message.content = '{"sql_query": "", "ambiguities": "", "missing_information": ""}'
+    reply.choices[0].message.content = json.dumps({
+        "sql_query": "", "ambiguities": "", "missing_information": "",
+        "tables_descriptions": [], "columns_descriptions": [],
+    })
     with patch(f"api.agents.utils.{target}") as provider:
         provider.return_value = [reply] if target == "batch_completion" else reply
         call()
@@ -106,12 +111,36 @@ def test_older_claude_models_get_only_a_temperature(model):
     "anthropic/claude-opus-5-6",
     "anthropic/claude-opus-4-7",
     "vertex_ai/claude-sonnet-5-6",
+    "azure_ai/claude-sonnet-5-6",
+    "bedrock/converse/us.anthropic.claude-opus-4-7-v1:0",
+    "claude-sonnet-5-6",
     "anthropic/claude-not-released-yet",
 ])
 def test_newer_claude_models_get_no_sampling_settings(model):
     """Removed here, because LiteLLM only does it for models its data covers."""
     for kwargs in _single_and_batch(model):
         assert not {"temperature", "top_p"} & kwargs.keys()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("model", [
+    "ollama/warehouse-claude-alias",
+    "ollama/claude-alias",
+    "openai/my-claude-proxy",
+])
+def test_a_name_containing_claude_keeps_its_sampling_settings(model):
+    single, batch = _single_and_batch(model)
+    assert (single["temperature"], single["top_p"], batch["temperature"]) == (0, 1, 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("model", DEFAULTS.values())
+def test_table_search_sends_a_schema_without_references(model):
+    """LiteLLM breaks them when it sends the schema to Claude as a tool."""
+    with patch("api.graph.resolve_db"), patch("api.agents.utils.Config.COMPLETION_MODEL", model):
+        body = json.dumps(_wire_body(_captured(lambda: asyncio.run(find("db", ["q"], "")))))
+    assert "tables_descriptions" in body and "Column Description" in body
+    assert "$ref" not in body and "$defs" not in body
 
 
 @pytest.mark.unit
@@ -175,10 +204,12 @@ def test_litellm_is_not_reconfigured_for_the_host_application():
 @pytest.mark.unit
 @pytest.mark.parametrize("model, effort", [
     (_FALLBACK.completion, {"effort": "low"}),
+    (f"{_FALLBACK.completion}-prod", {"effort": "low"}),
+    ("gpt-5.4", {"effort": "none"}),  # Graphiti's own choice
     ("gpt-4.1", None),
 ])
 def test_memory_asks_azure_for_an_effort_the_model_accepts(model, effort):
-    """Graphiti has its own client, so ``reasoning_args`` does not reach it."""
+    """Graphiti has its own client, so ``compatible_args`` does not reach it."""
     class Reply(BaseModel):
         """Minimal structured reply."""
         text: str

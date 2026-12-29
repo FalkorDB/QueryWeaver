@@ -20,7 +20,10 @@ export const DEFAULT_MODEL = 'gpt-6.2-sol';
 const FORMER_DEFAULT_MODELS = ['gpt-4.1', 'gemini-3-pro-preview', 'claude-sonnet-4-5-20250929'];
 
 export function replaceFormerDefault(modelName: string, vendor: AIVendor): string {
-  if (!FORMER_DEFAULT_MODELS.includes(modelName)) return modelName;
+  // The settings form also accepts names with the provider, like "gemini/...".
+  const prefix = `${getVendorPrefix(vendor)}/`;
+  const bareName = modelName.startsWith(prefix) ? modelName.slice(prefix.length) : modelName;
+  if (!FORMER_DEFAULT_MODELS.includes(bareName)) return modelName;
   return getVendorConfig(vendor)?.exampleModel ?? DEFAULT_MODEL;
 }
 

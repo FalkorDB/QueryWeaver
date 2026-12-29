@@ -22,6 +22,7 @@ from api.config import Config
 from api.core.db_resolver import resolve_db
 from graphiti_core.nodes import EpisodeType
 from graphiti_core.llm_client import LLMConfig, OpenAIClient
+from graphiti_core.llm_client.openai_base_client import DEFAULT_REASONING
 from graphiti_core.embedder import OpenAIEmbedder, OpenAIEmbedderConfig
 from graphiti_core.cross_encoder import OpenAIRerankerClient
 from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
@@ -832,14 +833,16 @@ def create_graphiti_client(falkor_driver: FalkorDriver) -> Graphiti:
             model=config.llm_deployment,
         )
 
+        # Graphiti's default asks these for effort "none", which they reject.
+        deployments = (config.llm_deployment, config.small_model_deployment)
+        needs_effort = any(name.startswith(("gpt-6.1-sol", "gpt-6.2-sol")) for name in deployments)
+
         graphiti_client = Graphiti(
             graph_driver=falkor_driver,
             llm_client=OpenAIClient(
                 config=azure_llm_config,
                 client=llm_client_azure,
-                # Graphiti's default asks GPT-6 models for effort "none", which
-                # gpt-6.2-sol rejects. Older models are sent no effort at all.
-                reasoning="low",
+                reasoning="low" if needs_effort else DEFAULT_REASONING,
             ),
             embedder=OpenAIEmbedder(
                 config=OpenAIEmbedderConfig(
