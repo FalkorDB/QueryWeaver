@@ -225,8 +225,8 @@ IMPORTANT:
             content = run_completion(
                 self.messages,
                 label=f"healer.attempt{attempt + 1}",
+                effort="medium",
                 temperature=0.1,
-                max_tokens=2000
             )
             self.messages.append({"role": "assistant", "content": content})
             

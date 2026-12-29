@@ -2,7 +2,7 @@
 
 from unittest.mock import patch, MagicMock
 
-from api.config import Config
+from api.config import _PROVIDERS, Config
 
 import pytest
 
@@ -34,12 +34,12 @@ class TestValidateKeyRequest:
     def test_defaults(self):
         req = ValidateKeyRequest(api_key="sk-test123456")
         assert req.vendor == "openai"
-        assert req.model == "gpt-3.5-turbo"
+        assert req.model is None
 
     def test_custom_vendor_and_model(self):
-        req = ValidateKeyRequest(api_key="key", vendor="anthropic", model="claude-sonnet-4-5-20250929")
+        req = ValidateKeyRequest(api_key="key", vendor="anthropic", model="claude-sonnet-5-6")
         assert req.vendor == "anthropic"
-        assert req.model == "claude-sonnet-4-5-20250929"
+        assert req.model == "claude-sonnet-5-6"
 
 
 class TestValidateApiKeyEndpoint:
@@ -117,14 +117,47 @@ class TestValidateApiKeyEndpoint:
         # The validation call is bounded like every other provider call, so a
         # bad endpoint cannot hang the route (and with it every open stream).
         mock_completion.assert_called_once_with(
-            model="openai/gpt-3.5-turbo",
+            model="openai/gpt-6.2-sol",
             messages=[{"role": "user", "content": "test"}],
-            max_tokens=1,
+            max_tokens=4000,
             api_key="sk-validkey123456",
+            drop_params=True,
+            reasoning_effort="low",
             # One bounded attempt via the shared helper: a 401 is the
             # probe's answer, so library retries stay off.
             **Config.llm_call_bounds(),
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("vendor, api_key", [
+        ("openai", "sk-validkey123456"),
+        ("anthropic", "sk-ant-validkey123456"),
+        ("gemini", "AIzaSyTest123456"),
+        ("cohere", "validkey123456"),
+    ])
+    @patch('api.routes.settings.completion')
+    async def test_a_key_without_a_model_is_tried_on_the_vendors_default(
+            self, mock_completion, vendor, api_key, mock_request):
+        mock_completion.return_value = MagicMock(choices=[MagicMock()])
+
+        data = ValidateKeyRequest(api_key=api_key, vendor=vendor)
+        response = await validate_api_key.__wrapped__(mock_request, data)
+
+        assert response.status_code == 200
+        default = next(p.completion for p in _PROVIDERS if p.name == vendor)
+        assert mock_completion.call_args.kwargs["model"] == f"{vendor}/{default}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["gpt-5.2-pro", "ft:gpt-4o-mini-2024-07-18:org::abc"])
+    @patch('api.routes.settings.completion')
+    async def test_a_chosen_model_is_not_sent_an_effort(self, mock_completion, model, mock_request):
+        mock_completion.return_value = MagicMock(choices=[MagicMock()])
+
+        data = ValidateKeyRequest(api_key="sk-validkey123456", vendor="openai", model=model)
+        await validate_api_key.__wrapped__(mock_request, data)
+
+        assert mock_completion.call_args.kwargs["model"] == f"openai/{model}"
+        assert "reasoning_effort" not in mock_completion.call_args.kwargs
 
     @pytest.mark.asyncio
     @patch('api.routes.settings.completion')
@@ -175,8 +208,9 @@ class TestValidateApiKeyEndpoint:
         mock_completion.assert_called_once_with(
             model="gemini/gemini-pro",
             messages=[{"role": "user", "content": "test"}],
-            max_tokens=1,
+            max_tokens=4000,
             api_key="AIzaSyTest123456",
+            drop_params=True,
             # One bounded attempt via the shared helper: a 401 is the
             # probe's answer, so library retries stay off.
             **Config.llm_call_bounds(),

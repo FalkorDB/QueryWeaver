@@ -2,19 +2,30 @@
 
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
 
 from litellm import batch_completion, completion
-from api.config import Config
+from api.config import DEFAULT_COMPLETION_MODELS, Config
 
 # Backoff between retryable failures: base doubles per attempt, capped so a
 # late retry cannot sleep away the whole budget. Module-level so tests can
 # shrink it.
 _RETRY_BACKOFF_SECONDS = 0.5
 _RETRY_BACKOFF_CAP_SECONDS = 8.0
+
+_EMPTY_RESPONSE = "The provider returned a response with no choices"
+
+# Providers that serve Anthropic's models. Elsewhere, such as on Ollama, a name
+# with "claude" in it can be any model.
+_CLAUDE_PROVIDERS = {"anthropic", "azure_ai", "bedrock", "openrouter", "vertex_ai"}
+_CLAUDE_ID = re.compile(r"(?:^|[/.])claude-")
+# Claude 3 to 4.6.
+_CLAUDE_WITH_TEMPERATURE = re.compile(
+    r"claude-(?:[34]\b|(?:haiku|sonnet|opus)-4\b(?![.-](?:[7-9]|1\d)\b))")
 
 
 def _log_success(label: str, model: str, attempt: int, attempts: int,
@@ -142,15 +153,56 @@ def _attempt(base_args: Dict[str, Any], remaining: float, overrides: Dict[str, A
     duplicate keywords are a ``TypeError`` that way, so a caller overriding
     ``timeout`` would crash instead of overriding.
     """
-    return completion(**{
+    response = completion(**{
         **base_args,
         **Config.llm_call_bounds(timeout=remaining),
         **overrides,
     })
+    if not response.choices:
+        raise RuntimeError(_EMPTY_RESPONSE)
+    return response
 
 
-def run_completion(messages: List[Dict[str, str]], custom_model: str | None = None,
+def _refused(choice: Any) -> bool:
+    """Whether the model or a content filter declined to answer."""
+    return (getattr(choice, "finish_reason", None) == "content_filter"
+            or bool(getattr(choice.message, "refusal", None)))
+
+
+def _is_claude(model: str) -> bool:
+    provider, slash, _ = model.partition("/")
+    return (not slash or provider in _CLAUDE_PROVIDERS) and bool(_CLAUDE_ID.search(model))
+
+
+def compatible_args(args: Dict[str, Any], effort: str) -> Dict[str, Any]:
+    """Return completion kwargs *args*, adjusted to what their model accepts.
+
+    LiteLLM can drop unsupported settings (``drop_params``), but it goes by model
+    data that may be missing or out of date: it falls back to a bundled copy, and
+    knows nothing about fine-tunes or proxies. So what would fail a request is
+    decided here, and ``drop_params`` only covers the rest. It is passed per call
+    because the global flag would also change LiteLLM for an application that
+    embeds the SDK.
+
+    ``effort`` is sent only to QueryWeaver's default models, which are known to
+    accept ``low`` and ``medium``. Any other model uses its provider's default.
+    """
+    args = {**args, "drop_params": True}
+    model = args["model"]
+    if _is_claude(model):
+        # Older models reject top_p next to a temperature; newer ones reject both.
+        args.pop("top_p", None)
+        if not _CLAUDE_WITH_TEMPERATURE.search(model):
+            args.pop("temperature", None)
+    if model in DEFAULT_COMPLETION_MODELS:
+        args["reasoning_effort"] = effort
+    return args
+
+
+def run_completion(messages: List[Dict[str, str]],  # pylint: disable=too-many-locals,too-many-arguments
+                   custom_model: str | None = None,
                    custom_api_key: str | None = None, *, label: str = "llm",
+                   effort: str = "low", validate: Callable[[str], Any] | None = None,
                    **kwargs) -> str:
     """Run an LLM completion with optional custom model/key overrides.
 
@@ -161,16 +213,27 @@ def run_completion(messages: List[Dict[str, str]], custom_model: str | None = No
     left no trace of how long it ran. ``label`` names the caller in those log
     lines and is not forwarded to the provider.
 
+    ``effort`` is how hard a default model thinks. Most steps classify or
+    rephrase, so the default is ``low``; the steps that write SQL raise it.
+    Thinking is billed as output and counts against ``max_tokens``, so a caller
+    setting ``max_tokens`` must leave room for it.
+
+    ``validate`` is called with the reply and raises ``ValueError`` if it cannot
+    be used. The model is then told why and asked again, as one of the attempts,
+    unless it declined to answer.
+    LiteLLM does not make every model follow a ``response_format``.
+
     A caller may still override the bounds explicitly; doing so is logged so it
     cannot silently weaken the ceiling.
 
     Returns the content string from the first choice.
     """
-    base_args = {
+    base_args = compatible_args({
         "model": custom_model if custom_model else Config.COMPLETION_MODEL,
         "messages": messages,
         "top_p": 1,
-    }
+        **kwargs,
+    }, effort)
     if custom_api_key:
         base_args["api_key"] = custom_api_key
 
@@ -200,7 +263,7 @@ def run_completion(messages: List[Dict[str, str]], custom_model: str | None = No
         # budget.
         started = time.monotonic()
         try:
-            result = _attempt(base_args, remaining, kwargs)
+            result = _attempt(base_args, remaining, overrides)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             last_error = exc
             _log_failure(label, base_args["model"], f"{attempt}/{attempts}",
@@ -214,9 +277,28 @@ def run_completion(messages: List[Dict[str, str]], custom_model: str | None = No
                 break  # sleeping would outlive the budget
             continue
 
+        choice = result.choices[0]
+        content = choice.message.content
+        try:
+            if validate:
+                validate(content)
+        except ValueError as exc:
+            if _refused(choice):
+                logging.warning("llm_call label=%s model=%s outcome=refused", label, base_args["model"])
+                raise ValueError("The model declined to answer") from exc
+            last_error = exc
+            _log_failure(label, base_args["model"], f"{attempt}/{attempts}",
+                         elapsed=time.monotonic() - started, exc=exc)
+            base_args["messages"] = [*messages, {
+                "role": "user",
+                "content": f"Your last reply could not be used: {exc}\n"
+                           "Reply with only the JSON, in the required format.",
+            }]
+            continue
+
         _log_success(label, base_args["model"], attempt, attempts,
                      time.monotonic() - started)
-        return result.choices[0].message.content
+        return content
 
     if last_error is not None:
         raise last_error
@@ -268,13 +350,16 @@ def run_batch_completion(messages_list: List[List[Dict[str, str]]], *,
 
         started = time.monotonic()
         batch = batch_completion(**{
-            **base_args,
+            **compatible_args(base_args, "low"),
             "messages": [messages_list[i] for i in pending],
             **Config.llm_call_bounds(timeout=remaining),
         })
 
         retry_slots = []
         for slot, response in zip(pending, batch):
+            # LiteLLM can also leave None in a slot.
+            if not isinstance(response, Exception) and not getattr(response, "choices", None):
+                response = RuntimeError(_EMPTY_RESPONSE)
             results[slot] = response
             if isinstance(response, Exception) and _retryable(response):
                 retry_slots.append(slot)
