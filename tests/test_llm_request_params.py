@@ -176,14 +176,20 @@ def test_writing_sql_gets_more_effort_than_other_steps():
 
 @pytest.mark.unit
 @pytest.mark.parametrize("model", DEFAULTS.values())
-def test_descriptions_leave_room_for_text_after_thinking(model):
-    """Thinking counts against the limit, so it must never be able to use it all."""
+def test_descriptions_set_a_limit_above_any_thinking_budget(model):
+    """Thinking counts against the limit.
+
+    Only Cohere's default is sent a budget. The others choose how much to think,
+    so for them this checks the limit alone. A table whose description still
+    comes back empty is described by its name.
+    """
     with patch("api.utils.Config.COMPLETION_MODEL", model):
         kwargs = _captured(
             lambda: create_combined_description({"t": {"description": "", "columns": {}}}), "batch_completion")
     kwargs["messages"] = kwargs["messages"][0]
-    thinking = _wire_body(kwargs).get("thinking", {}).get("token_budget", 0)
-    assert kwargs["max_tokens"] - thinking >= 1000
+    budget = _wire_body(kwargs).get("thinking", {}).get("token_budget", 0)
+    assert (budget > 0) == model.startswith("cohere/")
+    assert kwargs["max_tokens"] - budget >= 1000
     assert kwargs["max_tokens"] <= 4096, "older models reject more than this"
 
 
