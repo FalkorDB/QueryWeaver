@@ -14,6 +14,7 @@ import pytest
 
 import api.agents.utils as agent_utils
 import api.graph as graph_module
+from api.utils import create_combined_description
 
 pytestmark = pytest.mark.unit
 
@@ -138,12 +139,24 @@ class TestRunCompletion:
 class TestRunBatchCompletion:
     """The batch loop retries only the slots worth retrying."""
 
-    def test_a_response_with_no_choices_is_a_failed_slot(self, monkeypatch):
-        """Table descriptions fall back to the table name for a failed slot."""
-        monkeypatch.setattr(agent_utils, "batch_completion", lambda **kwargs: [
-            types.SimpleNamespace(choices=[]) for _ in kwargs["messages"]])
-        result, = agent_utils.run_batch_completion([[{"role": "user", "content": "hi"}]], model="openai/m")
-        assert isinstance(result, RuntimeError)
+    @pytest.mark.parametrize("empty", [None, types.SimpleNamespace(choices=[])])
+    def test_an_empty_response_costs_only_its_own_table(self, monkeypatch, empty):
+        """It is retried, then the table is described by its name."""
+        batches = []
+
+        def fake_batch(**kwargs):
+            batches.append(kwargs["messages"])
+            described = types.SimpleNamespace(choices=[types.SimpleNamespace(message={"content": "described"})])
+            return [described, empty, described] if len(batches) == 1 else [empty]
+
+        monkeypatch.setattr(agent_utils, "batch_completion", fake_batch)
+        monkeypatch.setattr(agent_utils.Config, "LLM_MAX_RETRIES", 1)
+        tables = create_combined_description(
+            {name: {"description": "", "columns": {}} for name in ("a", "b", "c")})
+
+        assert {name: table["description"] for name, table in tables.items()} == {
+            "a": "described", "b": "b", "c": "described"}
+        assert [len(batch) for batch in batches] == [3, 1]
 
     def test_only_transient_failures_are_replayed(self, monkeypatch):
         monkeypatch.setattr(agent_utils.Config, "LLM_MAX_RETRIES", 2,

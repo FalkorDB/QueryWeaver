@@ -357,7 +357,8 @@ def run_batch_completion(messages_list: List[List[Dict[str, str]]], *,
 
         retry_slots = []
         for slot, response in zip(pending, batch):
-            if not isinstance(response, Exception) and not response.choices:
+            # LiteLLM can also leave None in a slot.
+            if not isinstance(response, Exception) and not getattr(response, "choices", None):
                 response = RuntimeError(_EMPTY_RESPONSE)
             results[slot] = response
             if isinstance(response, Exception) and _retryable(response):
