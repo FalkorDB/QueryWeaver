@@ -107,6 +107,8 @@ def test_older_claude_models_get_only_a_temperature(model):
     "vertex_ai/claude-sonnet-5-6",
     "azure_ai/claude-sonnet-5-6",
     "bedrock/converse/us.anthropic.claude-opus-4-7-v1:0",
+    "openrouter/anthropic/claude-sonnet-5-6",
+    "anthropic.claude-opus-4-7-v1:0",
     "claude-sonnet-5-6",
     "anthropic/claude-not-released-yet",
 ])
@@ -120,6 +122,8 @@ def test_newer_claude_models_get_no_sampling_settings(model):
 @pytest.mark.parametrize("model", [
     "ollama/warehouse-claude-alias",
     "ollama/claude-alias",
+    "ollama/anthropic/claude-alias",
+    "hosted_vllm/anthropic/claude-alias",
     "openai/my-claude-proxy",
 ])
 def test_a_name_containing_claude_keeps_its_sampling_settings(model):

@@ -6,11 +6,14 @@ policy decides both: ``_retryable`` judges the failure, ``run_completion`` and
 ``run_batch_completion`` apply the verdict against the remaining budget.
 """
 
+import asyncio
+import time
 import types
 
 import pytest
 
 import api.agents.utils as agent_utils
+import api.graph as graph_module
 
 pytestmark = pytest.mark.unit
 
@@ -205,3 +208,45 @@ class TestRunBatchCompletion:
 
         assert results[0].choices[0].message.content == "only one"
         assert isinstance(results[1], Exception), "an unanswered slot leaked as None"
+
+
+class TestUnusableReplies:
+    """LiteLLM does not make every model follow the table search schema."""
+
+    VALID = '{"tables_descriptions": [], "columns_descriptions": []}'
+
+    @staticmethod
+    def _search(monkeypatch, replies, seconds=0.0):
+        """Run a table search against *replies*; return the messages of each request."""
+        sent = []
+
+        def completion(**kwargs):
+            sent.append(kwargs["messages"])
+            time.sleep(seconds)
+            return _ok(replies[len(sent) - 1])
+
+        monkeypatch.setattr(agent_utils, "completion", completion)
+        monkeypatch.setattr(agent_utils.Config, "LLM_MAX_RETRIES", 1)
+        monkeypatch.setattr(graph_module, "resolve_db",
+                            lambda db: types.SimpleNamespace(select_graph=lambda graph_id: None))
+        assert asyncio.run(graph_module.find("db", ["q"], "")) == []
+        return sent
+
+    @pytest.mark.parametrize("reply", ["The accounts table.", '{"tables": []}', "", None])
+    def test_the_model_is_told_why_and_asked_again(self, monkeypatch, reply):
+        first, second = self._search(monkeypatch, [reply, self.VALID])
+        assert second[:-1] == first
+        assert second[-1]["role"] == "user"
+        assert "could not be used" in second[-1]["content"]
+
+    def test_a_valid_reply_is_not_asked_for_again(self, monkeypatch):
+        assert len(self._search(monkeypatch, [self.VALID])) == 1
+
+    def test_it_gives_up_after_the_configured_attempts(self, monkeypatch):
+        with pytest.raises(ValueError):
+            self._search(monkeypatch, ["no", "no", self.VALID])
+
+    def test_it_does_not_ask_again_once_the_time_is_spent(self, monkeypatch):
+        monkeypatch.setattr(agent_utils.Config, "LLM_TIMEOUT", 0.05)
+        with pytest.raises(ValueError):
+            self._search(monkeypatch, ["no", self.VALID], seconds=0.1)

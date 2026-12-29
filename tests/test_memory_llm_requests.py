@@ -23,28 +23,35 @@ from api.memory import graphiti_tool
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("size", ModelSize)
 @pytest.mark.parametrize("model, effort", [
     (_FALLBACK.completion, {"effort": "low"}),
     (f"{_FALLBACK.completion}-prod", {"effort": "low"}),
     ("gpt-5.4", {"effort": "none"}),  # Graphiti's own choice
     ("gpt-4.1", None),
 ])
-def test_memory_asks_azure_for_an_effort_the_model_accepts(model, effort):
-    """Graphiti has its own client, so ``compatible_args`` does not reach it."""
+def test_memory_asks_azure_for_an_effort_the_model_accepts(model, effort, size):
+    """Graphiti has its own client, so ``compatible_args`` does not reach it.
+
+    The main and small deployments differ, and each gets its own effort.
+    """
     class Reply(BaseModel):
         """Minimal structured reply."""
         text: str
 
     azure = MagicMock()
     azure.responses.parse = AsyncMock(return_value=MagicMock(output_text='{"text": "ok"}'))
-    config = MagicMock(llm_deployment=model, small_model_deployment="gpt-6-luna", embedding_deployment="e")
+    other = "gpt-5.4" if model.startswith("gpt-6.2") else "gpt-6.2-sol"
+    main, small = (other, model) if size is ModelSize.small else (model, other)
+    config = MagicMock(llm_deployment=main, small_model_deployment=small, embedding_deployment="e")
     with patch.object(graphiti_tool, "get_azure_openai_clients", return_value=(azure, MagicMock(), config)), \
             patch.object(graphiti_tool.Config, "AZURE_FLAG", True), \
             patch.object(graphiti_tool, "Graphiti") as graphiti:
         graphiti_tool.create_graphiti_client(MagicMock())
     client = graphiti.call_args.kwargs["llm_client"]
 
-    asyncio.run(client.generate_response([Message(role="user", content="hi")], response_model=Reply))
+    asyncio.run(client.generate_response(
+        [Message(role="user", content="hi")], response_model=Reply, model_size=size))
     sent = azure.responses.parse.call_args.kwargs
     assert sent["model"] == model
     assert sent.get("reasoning") == effort

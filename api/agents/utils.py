@@ -6,7 +6,7 @@ import re
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
 
 from litellm import batch_completion, completion
 from api.config import DEFAULT_COMPLETION_MODELS, Config
@@ -17,10 +17,10 @@ from api.config import DEFAULT_COMPLETION_MODELS, Config
 _RETRY_BACKOFF_SECONDS = 0.5
 _RETRY_BACKOFF_CAP_SECONDS = 8.0
 
-# A Claude model ID on a route that serves it: claude-*, anthropic/claude-*,
-# vertex_ai/claude-*, azure_ai/claude-*, bedrock/*anthropic.claude-*. A name that
-# only contains "claude", such as an Ollama alias, can be any model.
-_CLAUDE = re.compile(r"(?:^|(?:^|/)(?:anthropic|vertex_ai|azure_ai)/|\banthropic\.)claude-")
+# Providers that serve Anthropic's models. Elsewhere, such as on Ollama, a name
+# with "claude" in it can be any model.
+_CLAUDE_PROVIDERS = {"anthropic", "azure_ai", "bedrock", "openrouter", "vertex_ai"}
+_CLAUDE_ID = re.compile(r"(?:^|[/.])claude-")
 # Claude 3 to 4.6.
 _CLAUDE_WITH_TEMPERATURE = re.compile(
     r"claude-(?:[34]\b|(?:haiku|sonnet|opus)-4\b(?![.-](?:[7-9]|1\d)\b))")
@@ -158,6 +158,11 @@ def _attempt(base_args: Dict[str, Any], remaining: float, overrides: Dict[str, A
     })
 
 
+def _is_claude(model: str) -> bool:
+    provider, slash, _ = model.partition("/")
+    return (not slash or provider in _CLAUDE_PROVIDERS) and bool(_CLAUDE_ID.search(model))
+
+
 def compatible_args(args: Dict[str, Any], effort: str) -> Dict[str, Any]:
     """Return completion kwargs *args*, adjusted to what their model accepts.
 
@@ -173,7 +178,7 @@ def compatible_args(args: Dict[str, Any], effort: str) -> Dict[str, Any]:
     """
     args = {**args, "drop_params": True}
     model = args["model"]
-    if _CLAUDE.search(model):
+    if _is_claude(model):
         # Older models reject top_p next to a temperature; newer ones reject both.
         args.pop("top_p", None)
         if not _CLAUDE_WITH_TEMPERATURE.search(model):
@@ -183,10 +188,11 @@ def compatible_args(args: Dict[str, Any], effort: str) -> Dict[str, Any]:
     return args
 
 
-def run_completion(messages: List[Dict[str, str]],  # pylint: disable=too-many-locals
+def run_completion(messages: List[Dict[str, str]],  # pylint: disable=too-many-locals,too-many-arguments
                    custom_model: str | None = None,
                    custom_api_key: str | None = None, *, label: str = "llm",
-                   effort: str = "low", **kwargs) -> str:
+                   effort: str = "low", validate: Callable[[str], Any] | None = None,
+                   **kwargs) -> str:
     """Run an LLM completion with optional custom model/key overrides.
 
     Bounds the call with ``Config.llm_call_bounds()``: ``LLM_TIMEOUT`` is the
@@ -200,6 +206,10 @@ def run_completion(messages: List[Dict[str, str]],  # pylint: disable=too-many-l
     rephrase, so the default is ``low``; the steps that write SQL raise it.
     Thinking is billed as output and counts against ``max_tokens``, so a caller
     setting ``max_tokens`` must leave room for it.
+
+    ``validate`` is called with the reply and raises ``ValueError`` if it cannot
+    be used. The model is then told why and asked again, as one of the attempts.
+    LiteLLM does not make every model follow a ``response_format``.
 
     A caller may still override the bounds explicitly; doing so is logged so it
     cannot silently weaken the ceiling.
@@ -255,9 +265,24 @@ def run_completion(messages: List[Dict[str, str]],  # pylint: disable=too-many-l
                 break  # sleeping would outlive the budget
             continue
 
+        content = result.choices[0].message.content
+        try:
+            if validate:
+                validate(content)
+        except ValueError as exc:
+            last_error = exc
+            _log_failure(label, base_args["model"], f"{attempt}/{attempts}",
+                         elapsed=time.monotonic() - started, exc=exc)
+            base_args["messages"] = [*messages, {
+                "role": "user",
+                "content": f"Your last reply could not be used: {exc}\n"
+                           "Reply with only the JSON, in the required format.",
+            }]
+            continue
+
         _log_success(label, base_args["model"], attempt, attempts,
                      time.monotonic() - started)
-        return result.choices[0].message.content
+        return content
 
     if last_error is not None:
         raise last_error

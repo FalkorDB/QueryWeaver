@@ -339,11 +339,11 @@ async def find( # pylint: disable=too-many-locals
         ],
         label="find.tables",
         response_format=_descriptions_format(),
+        validate=Descriptions.model_validate_json,
         temperature=0,
     )
 
-    json_data = json.loads(completion_content)
-    descriptions = Descriptions(**json_data)
+    descriptions = Descriptions.model_validate_json(completion_content)
     descriptions_text = ([desc.description for desc in descriptions.tables_descriptions] +
                          [desc.description for desc in descriptions.columns_descriptions])
     if not descriptions_text:

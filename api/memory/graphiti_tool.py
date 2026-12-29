@@ -22,7 +22,6 @@ from api.config import Config
 from api.core.db_resolver import resolve_db
 from graphiti_core.nodes import EpisodeType
 from graphiti_core.llm_client import LLMConfig, OpenAIClient
-from graphiti_core.llm_client.openai_base_client import DEFAULT_REASONING
 from graphiti_core.embedder import OpenAIEmbedder, OpenAIEmbedderConfig
 from graphiti_core.cross_encoder import OpenAIRerankerClient
 from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
@@ -820,6 +819,18 @@ def get_azure_openai_clients():
 
     return llm_client_azure, embedding_client_azure, config
 
+
+class _AzureMemoryClient(OpenAIClient):
+    """Graphiti's client, with an effort that each deployment accepts."""
+
+    @staticmethod
+    def _resolve_reasoning_effort(model: str, reasoning: str | None) -> str | None:
+        # Graphiti's default asks these for effort "none", which they reject.
+        if model.startswith(("gpt-6.1-sol", "gpt-6.2-sol")):
+            return "low"
+        return OpenAIClient._resolve_reasoning_effort(model, reasoning)
+
+
 def create_graphiti_client(falkor_driver: FalkorDriver) -> Graphiti:
     """Create a Graphiti client configured with Azure OpenAI."""
     # Initialize Graphiti with Azure OpenAI clients
@@ -833,17 +844,9 @@ def create_graphiti_client(falkor_driver: FalkorDriver) -> Graphiti:
             model=config.llm_deployment,
         )
 
-        # Graphiti's default asks these for effort "none", which they reject.
-        deployments = (config.llm_deployment, config.small_model_deployment)
-        needs_effort = any(name.startswith(("gpt-6.1-sol", "gpt-6.2-sol")) for name in deployments)
-
         graphiti_client = Graphiti(
             graph_driver=falkor_driver,
-            llm_client=OpenAIClient(
-                config=azure_llm_config,
-                client=llm_client_azure,
-                reasoning="low" if needs_effort else DEFAULT_REASONING,
-            ),
+            llm_client=_AzureMemoryClient(config=azure_llm_config, client=llm_client_azure),
             embedder=OpenAIEmbedder(
                 config=OpenAIEmbedderConfig(
                     embedding_model=config.embedding_deployment,
