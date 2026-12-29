@@ -31,9 +31,9 @@ class _ProviderError(Exception):
             )
 
 
-def _ok(content="ok"):
-    message = types.SimpleNamespace(content=content)
-    choice = types.SimpleNamespace(message=message)
+def _ok(content="ok", refusal=None, finish_reason="stop"):
+    message = types.SimpleNamespace(content=content, refusal=refusal)
+    choice = types.SimpleNamespace(message=message, finish_reason=finish_reason)
     return types.SimpleNamespace(choices=[choice])
 
 
@@ -123,9 +123,27 @@ class TestRunCompletion:
         assert result == "recovered"
         assert len(calls) == 2
 
+    def test_a_response_with_no_choices_is_retried(self, monkeypatch):
+        monkeypatch.setattr(agent_utils.Config, "LLM_MAX_RETRIES", 1)
+        responses = [types.SimpleNamespace(choices=[]), _ok("recovered")]
+        monkeypatch.setattr(agent_utils, "completion", lambda **kwargs: responses.pop(0))
+        assert agent_utils.run_completion([{"role": "user", "content": "hi"}]) == "recovered"
+
+    def test_no_choices_at_all_is_a_clear_failure(self, monkeypatch):
+        monkeypatch.setattr(agent_utils, "completion", lambda **kwargs: types.SimpleNamespace(choices=[]))
+        with pytest.raises(RuntimeError, match="no choices"):
+            agent_utils.run_completion([{"role": "user", "content": "hi"}])
+
 
 class TestRunBatchCompletion:
     """The batch loop retries only the slots worth retrying."""
+
+    def test_a_response_with_no_choices_is_a_failed_slot(self, monkeypatch):
+        """Table descriptions fall back to the table name for a failed slot."""
+        monkeypatch.setattr(agent_utils, "batch_completion", lambda **kwargs: [
+            types.SimpleNamespace(choices=[]) for _ in kwargs["messages"]])
+        result, = agent_utils.run_batch_completion([[{"role": "user", "content": "hi"}]], model="openai/m")
+        assert isinstance(result, RuntimeError)
 
     def test_only_transient_failures_are_replayed(self, monkeypatch):
         monkeypatch.setattr(agent_utils.Config, "LLM_MAX_RETRIES", 2,
@@ -223,7 +241,8 @@ class TestUnusableReplies:
         def completion(**kwargs):
             sent.append(kwargs["messages"])
             time.sleep(seconds)
-            return _ok(replies[len(sent) - 1])
+            reply = replies[len(sent) - 1]
+            return reply if isinstance(reply, types.SimpleNamespace) else _ok(reply)
 
         monkeypatch.setattr(agent_utils, "completion", completion)
         monkeypatch.setattr(agent_utils.Config, "LLM_MAX_RETRIES", 1)
@@ -238,6 +257,14 @@ class TestUnusableReplies:
         assert second[:-1] == first
         assert second[-1]["role"] == "user"
         assert "could not be used" in second[-1]["content"]
+
+    @pytest.mark.parametrize("reply", [
+        _ok(None, finish_reason="content_filter"),
+        _ok(None, refusal="I can't help with that."),
+    ])
+    def test_a_refusal_is_not_asked_for_again(self, monkeypatch, reply):
+        with pytest.raises(ValueError, match="declined to answer"):
+            self._search(monkeypatch, [reply, self.VALID])
 
     def test_a_valid_reply_is_not_asked_for_again(self, monkeypatch):
         assert len(self._search(monkeypatch, [self.VALID])) == 1

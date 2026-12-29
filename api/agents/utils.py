@@ -17,6 +17,8 @@ from api.config import DEFAULT_COMPLETION_MODELS, Config
 _RETRY_BACKOFF_SECONDS = 0.5
 _RETRY_BACKOFF_CAP_SECONDS = 8.0
 
+_EMPTY_RESPONSE = "The provider returned a response with no choices"
+
 # Providers that serve Anthropic's models. Elsewhere, such as on Ollama, a name
 # with "claude" in it can be any model.
 _CLAUDE_PROVIDERS = {"anthropic", "azure_ai", "bedrock", "openrouter", "vertex_ai"}
@@ -151,11 +153,20 @@ def _attempt(base_args: Dict[str, Any], remaining: float, overrides: Dict[str, A
     duplicate keywords are a ``TypeError`` that way, so a caller overriding
     ``timeout`` would crash instead of overriding.
     """
-    return completion(**{
+    response = completion(**{
         **base_args,
         **Config.llm_call_bounds(timeout=remaining),
         **overrides,
     })
+    if not response.choices:
+        raise RuntimeError(_EMPTY_RESPONSE)
+    return response
+
+
+def _refused(choice: Any) -> bool:
+    """Whether the model or a content filter declined to answer."""
+    return (getattr(choice, "finish_reason", None) == "content_filter"
+            or bool(getattr(choice.message, "refusal", None)))
 
 
 def _is_claude(model: str) -> bool:
@@ -208,7 +219,8 @@ def run_completion(messages: List[Dict[str, str]],  # pylint: disable=too-many-l
     setting ``max_tokens`` must leave room for it.
 
     ``validate`` is called with the reply and raises ``ValueError`` if it cannot
-    be used. The model is then told why and asked again, as one of the attempts.
+    be used. The model is then told why and asked again, as one of the attempts,
+    unless it declined to answer.
     LiteLLM does not make every model follow a ``response_format``.
 
     A caller may still override the bounds explicitly; doing so is logged so it
@@ -265,11 +277,15 @@ def run_completion(messages: List[Dict[str, str]],  # pylint: disable=too-many-l
                 break  # sleeping would outlive the budget
             continue
 
-        content = result.choices[0].message.content
+        choice = result.choices[0]
+        content = choice.message.content
         try:
             if validate:
                 validate(content)
         except ValueError as exc:
+            if _refused(choice):
+                logging.warning("llm_call label=%s model=%s outcome=refused", label, base_args["model"])
+                raise ValueError("The model declined to answer") from exc
             last_error = exc
             _log_failure(label, base_args["model"], f"{attempt}/{attempts}",
                          elapsed=time.monotonic() - started, exc=exc)
@@ -341,6 +357,8 @@ def run_batch_completion(messages_list: List[List[Dict[str, str]]], *,
 
         retry_slots = []
         for slot, response in zip(pending, batch):
+            if not isinstance(response, Exception) and not response.choices:
+                response = RuntimeError(_EMPTY_RESPONSE)
             results[slot] = response
             if isinstance(response, Exception) and _retryable(response):
                 retry_slots.append(slot)
