@@ -618,7 +618,7 @@ const DatabaseModal = ({ open, onOpenChange }: DatabaseModalProps) => {
                         <p className="text-xs text-red-500">{schemaError}</p>
                       ) : (
                         <p className="text-xs text-muted-foreground">
-                          Leave empty to use the default &apos;public&apos; schema
+                          Leave empty to use the connection&apos;s default search path (usually &apos;public&apos;)
                         </p>
                       )}
                     </div>
