@@ -6,11 +6,15 @@ policy decides both: ``_retryable`` judges the failure, ``run_completion`` and
 ``run_batch_completion`` apply the verdict against the remaining budget.
 """
 
+import asyncio
+import time
 import types
 
 import pytest
 
 import api.agents.utils as agent_utils
+import api.graph as graph_module
+from api.utils import create_combined_description
 
 pytestmark = pytest.mark.unit
 
@@ -28,9 +32,9 @@ class _ProviderError(Exception):
             )
 
 
-def _ok(content="ok"):
-    message = types.SimpleNamespace(content=content)
-    choice = types.SimpleNamespace(message=message)
+def _ok(content="ok", refusal=None, finish_reason="stop"):
+    message = types.SimpleNamespace(content=content, refusal=refusal)
+    choice = types.SimpleNamespace(message=message, finish_reason=finish_reason)
     return types.SimpleNamespace(choices=[choice])
 
 
@@ -120,9 +124,39 @@ class TestRunCompletion:
         assert result == "recovered"
         assert len(calls) == 2
 
+    def test_a_response_with_no_choices_is_retried(self, monkeypatch):
+        monkeypatch.setattr(agent_utils.Config, "LLM_MAX_RETRIES", 1)
+        responses = [types.SimpleNamespace(choices=[]), _ok("recovered")]
+        monkeypatch.setattr(agent_utils, "completion", lambda **kwargs: responses.pop(0))
+        assert agent_utils.run_completion([{"role": "user", "content": "hi"}]) == "recovered"
+
+    def test_no_choices_at_all_is_a_clear_failure(self, monkeypatch):
+        monkeypatch.setattr(agent_utils, "completion", lambda **kwargs: types.SimpleNamespace(choices=[]))
+        with pytest.raises(RuntimeError, match="no choices"):
+            agent_utils.run_completion([{"role": "user", "content": "hi"}])
+
 
 class TestRunBatchCompletion:
     """The batch loop retries only the slots worth retrying."""
+
+    @pytest.mark.parametrize("empty", [None, types.SimpleNamespace(choices=[])])
+    def test_an_empty_response_costs_only_its_own_table(self, monkeypatch, empty):
+        """It is retried, then the table is described by its name."""
+        batches = []
+
+        def fake_batch(**kwargs):
+            batches.append(kwargs["messages"])
+            described = types.SimpleNamespace(choices=[types.SimpleNamespace(message={"content": "described"})])
+            return [described, empty, described] if len(batches) == 1 else [empty]
+
+        monkeypatch.setattr(agent_utils, "batch_completion", fake_batch)
+        monkeypatch.setattr(agent_utils.Config, "LLM_MAX_RETRIES", 1)
+        tables = create_combined_description(
+            {name: {"description": "", "columns": {}} for name in ("a", "b", "c")})
+
+        assert {name: table["description"] for name, table in tables.items()} == {
+            "a": "described", "b": "b", "c": "described"}
+        assert [len(batch) for batch in batches] == [3, 1]
 
     def test_only_transient_failures_are_replayed(self, monkeypatch):
         monkeypatch.setattr(agent_utils.Config, "LLM_MAX_RETRIES", 2,
@@ -205,3 +239,54 @@ class TestRunBatchCompletion:
 
         assert results[0].choices[0].message.content == "only one"
         assert isinstance(results[1], Exception), "an unanswered slot leaked as None"
+
+
+class TestUnusableReplies:
+    """LiteLLM does not make every model follow the table search schema."""
+
+    VALID = '{"tables_descriptions": [], "columns_descriptions": []}'
+
+    @staticmethod
+    def _search(monkeypatch, replies, seconds=0.0):
+        """Run a table search against *replies*; return the messages of each request."""
+        sent = []
+
+        def completion(**kwargs):
+            sent.append(kwargs["messages"])
+            time.sleep(seconds)
+            reply = replies[len(sent) - 1]
+            return reply if isinstance(reply, types.SimpleNamespace) else _ok(reply)
+
+        monkeypatch.setattr(agent_utils, "completion", completion)
+        monkeypatch.setattr(agent_utils.Config, "LLM_MAX_RETRIES", 1)
+        monkeypatch.setattr(graph_module, "resolve_db",
+                            lambda db: types.SimpleNamespace(select_graph=lambda graph_id: None))
+        assert asyncio.run(graph_module.find("db", ["q"], "")) == []
+        return sent
+
+    @pytest.mark.parametrize("reply", ["The accounts table.", '{"tables": []}', "", None])
+    def test_the_model_is_told_why_and_asked_again(self, monkeypatch, reply):
+        first, second = self._search(monkeypatch, [reply, self.VALID])
+        assert second[:-1] == first
+        assert second[-1]["role"] == "user"
+        assert "could not be used" in second[-1]["content"]
+
+    @pytest.mark.parametrize("reply", [
+        _ok(None, finish_reason="content_filter"),
+        _ok(None, refusal="I can't help with that."),
+    ])
+    def test_a_refusal_is_not_asked_for_again(self, monkeypatch, reply):
+        with pytest.raises(ValueError, match="declined to answer"):
+            self._search(monkeypatch, [reply, self.VALID])
+
+    def test_a_valid_reply_is_not_asked_for_again(self, monkeypatch):
+        assert len(self._search(monkeypatch, [self.VALID])) == 1
+
+    def test_it_gives_up_after_the_configured_attempts(self, monkeypatch):
+        with pytest.raises(ValueError):
+            self._search(monkeypatch, ["no", "no", self.VALID])
+
+    def test_it_does_not_ask_again_once_the_time_is_spent(self, monkeypatch):
+        monkeypatch.setattr(agent_utils.Config, "LLM_TIMEOUT", 0.05)
+        with pytest.raises(ValueError):
+            self._search(monkeypatch, ["no", self.VALID], seconds=0.1)

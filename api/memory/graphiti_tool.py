@@ -783,7 +783,7 @@ class AzureOpenAIConfig:
         # Extract just the model name without provider prefix for Graphiti
         self.embedding_model = extract_embedding_model_name(Config.EMBEDDING_MODEL_NAME)
             
-        self.small_model = os.getenv('AZURE_SMALL_MODEL', 'gpt-4o-mini')
+        self.small_model = os.getenv('AZURE_SMALL_MODEL', 'gpt-6-luna')
         
         # Use model names directly instead of deployment names
         self.llm_deployment = self.model_choice
@@ -819,6 +819,18 @@ def get_azure_openai_clients():
 
     return llm_client_azure, embedding_client_azure, config
 
+
+class _AzureMemoryClient(OpenAIClient):
+    """Graphiti's client, with an effort that each deployment accepts."""
+
+    @staticmethod
+    def _resolve_reasoning_effort(model: str, reasoning: str | None) -> str | None:
+        # Graphiti's default asks these for effort "none", which they reject.
+        if model.startswith(("gpt-6.1-sol", "gpt-6.2-sol")):
+            return "low"
+        return OpenAIClient._resolve_reasoning_effort(model, reasoning)
+
+
 def create_graphiti_client(falkor_driver: FalkorDriver) -> Graphiti:
     """Create a Graphiti client configured with Azure OpenAI."""
     # Initialize Graphiti with Azure OpenAI clients
@@ -834,7 +846,7 @@ def create_graphiti_client(falkor_driver: FalkorDriver) -> Graphiti:
 
         graphiti_client = Graphiti(
             graph_driver=falkor_driver,
-            llm_client=OpenAIClient(config=azure_llm_config, client=llm_client_azure),
+            llm_client=_AzureMemoryClient(config=azure_llm_config, client=llm_client_azure),
             embedder=OpenAIEmbedder(
                 config=OpenAIEmbedderConfig(
                     embedding_model=config.embedding_deployment,

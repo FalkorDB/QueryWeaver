@@ -4,7 +4,7 @@ import pytest
 
 from api.config import _resolve_llm
 
-AZURE_DEFAULTS = ("azure", "azure/gpt-4.1", "azure/text-embedding-ada-002")
+AZURE_DEFAULTS = ("azure", "azure/gpt-6.2-sol", "azure/text-embedding-ada-002")
 
 
 @pytest.mark.unit
@@ -26,15 +26,15 @@ def test_provider_priority(env, provider):
 @pytest.mark.parametrize("env, expected", [
     ({}, AZURE_DEFAULTS),
     ({"AZURE_MODEL": "m", "AZURE_EMBEDDING_MODEL": "e"}, ("azure", "azure/m", "azure/e")),
-    ({"OPENAI_API_KEY": "k"}, ("openai", "openai/gpt-4.1", "openai/text-embedding-ada-002")),
+    ({"OPENAI_API_KEY": "k"}, ("openai", "openai/gpt-6.2-sol", "openai/text-embedding-ada-002")),
     ({"OPENAI_API_KEY": "k", "OPENAI_MODEL": "m", "OPENAI_EMBEDDING_MODEL": "e"}, ("openai", "openai/m", "openai/e")),
-    ({"GEMINI_API_KEY": "k"}, ("gemini", "gemini/gemini-3-pro-preview", "gemini/gemini-embedding-001")),
+    ({"GEMINI_API_KEY": "k"}, ("gemini", "gemini/gemini-helium", "gemini/gemini-embedding-001")),
     ({"GEMINI_API_KEY": "k", "GEMINI_MODEL": "m", "GEMINI_EMBEDDING_MODEL": "e"}, ("gemini", "gemini/m", "gemini/e")),
     ({"ANTHROPIC_API_KEY": "k", "VOYAGE_API_KEY": "k"},
-     ("anthropic", "anthropic/claude-sonnet-4-5-20250929", "voyage/voyage-3")),
+     ("anthropic", "anthropic/claude-sonnet-5-6", "voyage/voyage-3")),
     ({"ANTHROPIC_API_KEY": "k", "VOYAGE_API_KEY": "k", "ANTHROPIC_MODEL": "m"},
      ("anthropic", "anthropic/m", "voyage/voyage-3")),
-    ({"COHERE_API_KEY": "k"}, ("cohere", "cohere/command-a-03-2025", "cohere/embed-v4.0")),
+    ({"COHERE_API_KEY": "k"}, ("cohere", "cohere/command-a-plus-05-2026", "cohere/embed-v4.0")),
     ({"COHERE_API_KEY": "k", "COHERE_MODEL": "m", "COHERE_EMBEDDING_MODEL": "e"}, ("cohere", "cohere/m", "cohere/e")),
     ({"OLLAMA_MODEL": "llama3.1"}, ("ollama", "ollama/llama3.1", "ollama/nomic-embed-text")),
     ({"OLLAMA_MODEL": "llama3.1", "OLLAMA_EMBEDDING_MODEL": "e"}, ("ollama", "ollama/llama3.1", "ollama/e")),
@@ -48,7 +48,7 @@ def test_defaults_and_provider_overrides(env, expected):
     ({"AZURE_MODEL": "", "AZURE_EMBEDDING_MODEL": ""}, AZURE_DEFAULTS),
     ({"COMPLETION_MODEL": "", "EMBEDDING_MODEL": ""}, AZURE_DEFAULTS),
     ({"COHERE_API_KEY": "k", "COHERE_MODEL": "", "COHERE_EMBEDDING_MODEL": ""},
-     ("cohere", "cohere/command-a-03-2025", "cohere/embed-v4.0")),
+     ("cohere", "cohere/command-a-plus-05-2026", "cohere/embed-v4.0")),
 ])
 def test_empty_values_fall_back_to_defaults(env, expected):
     assert _resolve_llm(env) == expected

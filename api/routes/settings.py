@@ -8,7 +8,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from litellm import completion
 
-from api.config import Config
+from api.agents.utils import compatible_args
+from api.config import Config, default_completion_model
 from api.auth.user_management import token_required
 from api.routes.tokens import UNAUTHORIZED_RESPONSE
 
@@ -24,7 +25,7 @@ class ValidateKeyRequest(BaseModel):
     """Request model for API key validation."""
     api_key: str
     vendor: str = "openai"
-    model: str = "gpt-3.5-turbo"
+    model: str | None = None  # None: the vendor's default
 
 
 @settings_router.post("/validate-api-key", responses={401: UNAUTHORIZED_RESPONSE})
@@ -53,6 +54,9 @@ async def validate_api_key(request: Request, data: ValidateKeyRequest):  # pylin
             content={"valid": False, "error": f"Unsupported vendor for key validation. Supported: {allowed}"},
             status_code=400
         )
+
+    if model is None:
+        model = default_completion_model(vendor)
 
     # Validate model is not empty
     if not model or not model.strip():
@@ -83,10 +87,14 @@ async def validate_api_key(request: Request, data: ValidateKeyRequest):  # pylin
         test_response = await asyncio.to_thread(
             functools.partial(
                 completion,
-                model=full_model_name,
-                messages=[{"role": "user", "content": "test"}],
-                max_tokens=1,
-                api_key=api_key,
+                **compatible_args({
+                    "model": full_model_name,
+                    "messages": [{"role": "user", "content": "test"}],
+                    # A reasoning model thinks before it answers and may fail
+                    # outright when the limit leaves no room for that.
+                    "max_tokens": 4000,
+                    "api_key": api_key,
+                }, "low"),
                 # One bounded attempt, retries off: a key-validation probe
                 # wants the provider's verdict, and a 401 is that verdict -
                 # replaying it would only delay the answer.

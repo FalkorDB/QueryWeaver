@@ -4,6 +4,11 @@ import os
 import subprocess
 import time
 
+# LiteLLM downloads its model data at import and falls back to a bundled copy,
+# which knows fewer models. Test with that copy: it is the harder case, and the
+# results do not depend on the network. Set before anything imports litellm.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
 import pytest  # pylint: disable=wrong-import-position
 import requests  # pylint: disable=wrong-import-position
 

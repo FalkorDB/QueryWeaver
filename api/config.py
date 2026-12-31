@@ -121,13 +121,24 @@ class _Provider:
 # Checked in order; the first provider whose env var is set wins.
 _PROVIDERS = (
     _Provider("ollama", "OLLAMA_MODEL", None, "nomic-embed-text"),
-    _Provider("openai", "OPENAI_API_KEY", "gpt-4.1", "text-embedding-ada-002"),
-    _Provider("gemini", "GEMINI_API_KEY", "gemini-3-pro-preview", "gemini-embedding-001"),
-    _Provider("anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-4-5-20250929", None),
-    _Provider("cohere", "COHERE_API_KEY", "command-a-03-2025", "embed-v4.0"),
+    _Provider("openai", "OPENAI_API_KEY", "gpt-6.2-sol", "text-embedding-ada-002"),
+    _Provider("gemini", "GEMINI_API_KEY", "gemini-helium", "gemini-embedding-001"),
+    _Provider("anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-5-6", None),
+    _Provider("cohere", "COHERE_API_KEY", "command-a-plus-05-2026", "embed-v4.0"),
 )
 # Used when none of the above is configured.
-_FALLBACK = _Provider("azure", None, "gpt-4.1", "text-embedding-ada-002")
+_FALLBACK = _Provider("azure", None, "gpt-6.2-sol", "text-embedding-ada-002")
+
+
+# As "provider/model". Each has been checked to accept "low" and "medium" reasoning
+# effort, which the agents send to these models only.
+DEFAULT_COMPLETION_MODELS = frozenset(
+    f"{p.name}/{p.completion}" for p in (*_PROVIDERS, _FALLBACK) if p.completion)
+
+
+def default_completion_model(vendor: str) -> str | None:
+    """Return *vendor*'s default completion model as a bare name, if it has one."""
+    return next((p.completion for p in _PROVIDERS if p.name == vendor), None)
 
 
 def _select_provider(env: Mapping[str, str]) -> _Provider:

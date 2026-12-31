@@ -90,7 +90,8 @@ def create_combined_description(  # pylint: disable=too-many-locals
             batch_messages,
             model=Config.COMPLETION_MODEL,
             temperature=0,
-            max_tokens=50,
+            # Room for thinking; the prompt is what keeps the sentence short.
+            max_tokens=4000,
             label="table-descriptions",
         )
 
@@ -112,7 +113,7 @@ def generate_db_description(
     db_name: str,
     table_names: List[str],
     temperature: float = 0.5,
-    max_tokens: int = 150,
+    max_tokens: int = 4000,
 ) -> str:
     """
     Generates a short and concise description of a database.
@@ -121,7 +122,8 @@ def generate_db_description(
     - database_name (str): The name of the database.
     - table_names (list): A list of table names within the database.
     - temperature (float): Sampling temperature. Higher values mean more creativity (default: 0.5).
-    - max_tokens (int): The maximum number of tokens to generate in the response (default: 150).
+    - max_tokens (int): The maximum number of tokens to generate, including the model's
+      thinking (default: 4000).
 
     Returns:
     - str: A description of the database.

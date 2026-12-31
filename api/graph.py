@@ -36,6 +36,21 @@ class Descriptions(BaseModel):
     columns_descriptions: list[ColumnDescription]
 
 
+def _descriptions_format() -> Dict[str, Any]:
+    """Return ``Descriptions`` as a response format with nothing left as a ``$ref``.
+
+    For a Claude model missing from its data, LiteLLM sends the schema as a tool
+    and rewrites the references so that they no longer resolve.
+    """
+    schema = Descriptions.model_json_schema()
+    definitions = schema.pop("$defs")
+    schema["additionalProperties"] = False
+    for field in schema["properties"].values():
+        name = field["items"]["$ref"].rsplit("/", 1)[-1]
+        field["items"] = {**definitions[name], "additionalProperties": False}
+    return {"type": "json_schema", "json_schema": {"name": "Descriptions", "schema": schema, "strict": True}}
+
+
 async def get_db_description(graph_id: str, db=None) -> tuple[str, str]:
     """Get the database description from the graph."""
     graph = resolve_db(db).select_graph(graph_id)
@@ -323,12 +338,12 @@ async def find( # pylint: disable=too-many-locals
             },
         ],
         label="find.tables",
-        response_format=Descriptions,
+        response_format=_descriptions_format(),
+        validate=Descriptions.model_validate_json,
         temperature=0,
     )
 
-    json_data = json.loads(completion_content)
-    descriptions = Descriptions(**json_data)
+    descriptions = Descriptions.model_validate_json(completion_content)
     descriptions_text = ([desc.description for desc in descriptions.tables_descriptions] +
                          [desc.description for desc in descriptions.columns_descriptions])
     if not descriptions_text:

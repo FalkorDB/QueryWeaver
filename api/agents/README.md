@@ -19,10 +19,10 @@ This module contains various AI agents for the text2sql application. Each agent 
 - **Key Method**: `get_answer()` - Processes follow-up questions using conversation history
 - **Features**: Context awareness, data availability assessment
 
-### TaxonomyAgent (`taxonomy_agent.py`)
-- **Purpose**: Provides taxonomy classification and clarification for SQL queries
-- **Key Method**: `get_answer()` - Generates clarification questions for SQL queries
-- **Features**: WHERE clause analysis, user-friendly clarifications
+### HealerAgent (`healer_agent.py`)
+- **Purpose**: Repairs SQL queries that fail during execution
+- **Key Method**: `heal_and_execute()` - Takes the failed SQL and its execution error, then generates and executes a corrected query
+- **Features**: Uses new execution errors to guide further corrections, with up to three healing attempts by default (configurable via `max_healing_attempts`)
 
 ### ResponseFormatterAgent (`response_formatter_agent.py`)
 - **Purpose**: Formats SQL query results into user-readable responses

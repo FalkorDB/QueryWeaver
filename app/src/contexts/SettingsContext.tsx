@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
-import { DEFAULT_MODEL } from '@/utils/vendorConfig';
+import { DEFAULT_MODEL, replaceFormerDefault } from '@/utils/vendorConfig';
 
 export type AIVendor = 'openai' | 'google' | 'anthropic';
 
@@ -18,9 +18,10 @@ function loadStoredSettings(): StoredSettings {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
+      const vendor: AIVendor = parsed.vendor || 'openai';
       return {
-        vendor: parsed.vendor || 'openai',
-        modelName: parsed.modelName || DEFAULT_MODEL,
+        vendor,
+        modelName: replaceFormerDefault(parsed.modelName || DEFAULT_MODEL, vendor),
       };
     }
   } catch { /* ignore corrupt storage */ }
