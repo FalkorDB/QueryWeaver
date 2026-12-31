@@ -555,6 +555,25 @@ To change only one provider's defaults, set `<PROVIDER>_MODEL` / `<PROVIDER>_EMB
 
 On Azure the model name is your deployment name, so the defaults need deployments called `gpt-6.2-sol` and, for conversation memory, `gpt-6-luna` (override with `AZURE_SMALL_MODEL`). Keep the model's name at the start of a custom deployment name: that is how LiteLLM knows which settings the model accepts.
 
+#### Local OpenAI-compatible servers
+
+Any OpenAI-compatible server can be used through the OpenAI provider by pointing `OPENAI_API_BASE` at it. For example, [Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) runs models locally on Apple Silicon. Install it with `pip install rapid-mlx` (Python 3.12+) or `brew install rapid-mlx` (`--embedding-model` also needs the extra from `pip install 'rapid-mlx[embeddings]'`), then start it in its own terminal (it stays in the foreground):
+
+```bash
+rapid-mlx --no-telemetry serve mlx-community/Qwen3.5-4B-MLX-4bit \
+  --embedding-model mlx-community/embeddinggemma-300m-6bit --port 8000
+```
+
+```bash
+OPENAI_API_KEY=not-needed   # selects the OpenAI provider; not checked by the local server
+OPENAI_API_BASE=http://localhost:8000/v1
+OPENAI_BASE_URL=http://localhost:8000/v1   # keeps optional memory (Graphiti) calls on the local server
+OPENAI_MODEL=mlx-community/Qwen3.5-4B-MLX-4bit
+OPENAI_EMBEDDING_MODEL=mlx-community/embeddinggemma-300m-6bit
+```
+
+Memory has not been tested with local servers. In Docker, `localhost` is the container itself: set both URLs to `http://host.docker.internal:8000/v1`. On Linux, also pass `--add-host=host.docker.internal:host-gateway` to `docker run` and start the server bound to an address the Docker bridge can reach (for example `--host 0.0.0.0`).
+
 #### Docker examples with AI configuration
 
 Using OpenAI:
