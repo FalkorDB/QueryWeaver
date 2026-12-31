@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import pytest
 from falkordb.asyncio import FalkorDB
+from redis.exceptions import ResponseError
 
 from api.graph import get_user_rules, set_user_rules
 from api.loaders import graph_loader
@@ -107,6 +108,62 @@ async def test_a_reload_keeps_the_user_rules(client, graph_id):
     await _load(client, graph_id, {"orders": _table("id")})
 
     assert await get_user_rules(graph_id, db=client) == "Always filter by tenant_id."
+
+
+async def test_a_reload_whose_first_write_fails_keeps_the_rules_and_the_graph(client, graph_id):
+    """Clearing and writing the new Database node succeed or fail together."""
+    await _load(client, graph_id, {"orders": _table("id")})
+    await set_user_rules(graph_id, "Always filter by tenant_id.", db=client)
+
+    # A map cannot be stored as a property, so the node's CREATE is rejected.
+    with pytest.raises(ResponseError):
+        await graph_loader.load_to_graph(
+            graph_id, {"orders": _table("id")}, {}, db_name={"not": "storable"}, db=client
+        )
+
+    assert await get_user_rules(graph_id, db=client) == "Always filter by tenant_id."
+    assert await _rows(client, graph_id, "MATCH (t:Table) RETURN t.name") == [("orders",)]
+
+
+async def test_rules_saved_while_a_reload_runs_are_kept(client, graph_id):
+    """A save that lands just before the swap, or just after it, is not undone."""
+    await _load(client, graph_id, {"orders": _table("id")})
+    replace = graph_loader._replace_previous_load  # pylint: disable=protected-access
+
+    async def save_before(*args, **kwargs):
+        await set_user_rules(graph_id, "before", db=client)
+        await replace(*args, **kwargs)
+
+    async def save_after(*args, **kwargs):
+        await replace(*args, **kwargs)
+        await set_user_rules(graph_id, "after", db=client)
+
+    for rules, swap in (("before", save_before), ("after", save_after)):
+        with patch.object(graph_loader, "_replace_previous_load", swap):
+            await _load(client, graph_id, {"orders": _table("id")})
+        assert await get_user_rules(graph_id, db=client) == rules
+
+
+async def test_a_reload_takes_a_new_embedding_size(client, graph_id):
+    """The vector indexes are rebuilt, so a changed embedding model still loads."""
+    await _load(client, graph_id, {"orders": _table("id")})
+
+    async def bigger_size():
+        return VECTOR_SIZE * 2
+
+    async def bigger(texts):
+        return [vector * 2 for vector in await _embed(texts)]
+
+    with patch.object(graph_loader, "vector_size_off_loop", bigger_size), \
+         patch.object(graph_loader, "embed_off_loop", bigger):
+        await _load(client, graph_id, {"orders": _table("id", "total")})
+
+    for label, count in (("Table", 1), ("Column", 2)):
+        assert await _rows(
+            client, graph_id,
+            f"CALL db.idx.vector.queryNodes('{label}', 'embedding', 5, "
+            f"vecf32({[0.1] * VECTOR_SIZE * 2})) YIELD node RETURN count(node)",
+        ) == [(count,)]
 
 
 async def test_a_reload_that_fails_before_writing_leaves_the_graph(client, graph_id):

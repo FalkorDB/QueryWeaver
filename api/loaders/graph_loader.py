@@ -5,14 +5,17 @@ import json
 from array import array
 
 import tqdm
+from redis.exceptions import ResponseError
 
 from api.core.db_resolver import resolve_db
 from api.embeddings import embed_off_loop, vector_size_off_loop
 from api.utils import generate_db_description, create_combined_description
 
 
-async def _clear_previous_load(db_handle, graph_id: str) -> str:
-    """Delete what an earlier load of *graph_id* left, returning its user rules.
+async def _replace_previous_load(
+    graph, *, db_name: str, description: str, url: str
+) -> None:
+    """Swap whatever an earlier load left in *graph* for a new ``Database`` node.
 
     A refresh -- from the UI or the SDK -- and a second connect of the same
     database both load into the graph that is already there. Every write in
@@ -20,26 +23,41 @@ async def _clear_previous_load(db_handle, graph_id: str) -> str:
     (t:Table {name: ...})``, so loading on top of an old graph doubled every
     table and attached each new column to every table node of that name, old
     ones included: a refresh that now finds ``orders`` in another schema would
-    hang its columns on the old ``orders`` too. So the graph is replaced, not
-    added to. The user's rules are kept: they live on its ``Database`` node and
-    are the one thing in it that does not come from the database.
+    hang its columns on the old ``orders`` too. So the contents are replaced,
+    not added to.
+
+    The user's rules are kept: they live on the ``Database`` node and are the
+    one thing in it that cannot be read again from the database. That is why
+    this is a single query rather than a read, a delete and a write. A query is
+    atomic, so the rules are never missing from the graph: if it fails, the old
+    contents stay, and rules saved while a refresh runs land either before it,
+    and are carried over, or after it, on the new node.
     """
-    if graph_id not in await db_handle.list_graphs():
-        return ""
-    old = db_handle.select_graph(graph_id)
     # An earlier, doubled load may have left several Database nodes; take the
     # rules from whichever has them.
-    result = await old.query(
+    await graph.query(
         """
-        MATCH (d:Database)
-        WHERE d.user_rules IS NOT NULL AND d.user_rules <> ''
-        RETURN d.user_rules
-        LIMIT 1
-        """
+        OPTIONAL MATCH (d:Database)
+        WITH [rules IN collect(d.user_rules) WHERE rules <> ''] AS saved_rules
+        OPTIONAL MATCH (n)
+        DELETE n
+        WITH DISTINCT saved_rules
+        CREATE (:Database {
+            name: $db_name,
+            description: $description,
+            url: $url,
+            user_rules: coalesce(saved_rules[0], '')
+        })
+        """,
+        {"db_name": db_name, "description": description, "url": url},
     )
-    user_rules = result.result_set[0][0] if result.result_set else ""
-    await old.delete()
-    return user_rules
+    # Indexes outlive the nodes, and a vector index is fixed to the size it was
+    # created with, which changes when the embedding model does.
+    for label in ("Table", "Column"):
+        try:
+            await graph.query(f"DROP VECTOR INDEX FOR (n:{label}) ON (n.embedding)")
+        except ResponseError:
+            pass  # a first load has none to drop
 
 
 async def _embed_columns(table_name: str, table_info: dict, batch_size: int) -> list:
@@ -111,8 +129,8 @@ async def load_to_graph(  # pylint: disable=too-many-arguments,too-many-position
     - db_name: The name of the database.
     - db: Optional FalkorDB handle; falls back to the server singleton.
 
-    Replaces any graph already stored under *graph_id*, keeping only its user
-    rules (see ``_clear_previous_load``).
+    Replaces what is already stored under *graph_id*, keeping only its user
+    rules (see ``_replace_previous_load``).
     """
     # Off-loop: these are blocking network calls, and this coroutine runs
     # inside the connect/refresh streaming responses. Running them directly
@@ -132,9 +150,9 @@ async def load_to_graph(  # pylint: disable=too-many-arguments,too-many-position
     vectors = await _embed_schema(entities, batch_size)
 
     # Only now, with the provider calls that can fail behind us, is the old
-    # graph removed: a failure before this point leaves it as it was.
-    user_rules = await _clear_previous_load(resolve_db(db), graph_id)
+    # schema removed: a failure before this point leaves it as it was.
     graph = resolve_db(db).select_graph(graph_id)
+    await _replace_previous_load(graph, db_name=db_name, description=db_des, url=db_url)
 
     try:
         # Create vector indices
@@ -156,18 +174,6 @@ async def load_to_graph(  # pylint: disable=too-many-arguments,too-many-position
         await graph.query("CREATE INDEX FOR (p:Table) ON (p.name)")
     except Exception as e:  # pylint: disable=broad-exception-caught
         print(f"Error creating vector indices: {str(e)}")
-
-    await graph.query(
-        """
-        CREATE (d:Database {
-            name: $db_name,
-            description: $description,
-            url: $url,
-            user_rules: $user_rules
-        })
-        """,
-        {"db_name": db_name, "description": db_des, "url": db_url, "user_rules": user_rules},
-    )
 
     for table_name, table_info in tqdm.tqdm(entities.items(), desc="Creating Graph Table Nodes"):
         table_vector, column_vectors = vectors[table_name]
