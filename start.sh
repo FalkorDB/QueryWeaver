@@ -6,8 +6,8 @@ set -e
 # unset (api/extensions.py then connects to localhost:6379), or FALKORDB_URL
 # naming this container's own loopback (the .env.example default). When
 # FALKORDB_URL points at another host the bundled server would sit unused, so it
-# is not started. When it is started it has no password, so it listens on
-# 127.0.0.1 only and is never reachable from outside the container.
+# is not started. When it is started it has no password, so it listens on the
+# loopback addresses only and is never reachable from outside the container.
 START_BUNDLED_FALKORDB=true
 BUNDLED_FALKORDB_PORT=6379
 
@@ -37,7 +37,9 @@ if [ -n "${FALKORDB_URL:-}" ]; then
 fi
 
 if [ "$START_BUNDLED_FALKORDB" = "true" ]; then
-  redis-server --bind 127.0.0.1 --port "$BUNDLED_FALKORDB_PORT" \
+  # Both loopbacks, since FALKORDB_URL may name either. The "-" lets it start in
+  # a container without IPv6, where there is no ::1 to listen on.
+  redis-server --bind 127.0.0.1 -::1 --port "$BUNDLED_FALKORDB_PORT" \
     --loadmodule /var/lib/falkordb/bin/falkordb.so | cat &
   # $! is `cat`, which exits as soon as redis-server does.
   bundled_falkordb_pid=$!
