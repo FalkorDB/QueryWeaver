@@ -10,6 +10,37 @@ from api.embeddings import embed_off_loop, vector_size_off_loop
 from api.utils import generate_db_description, create_combined_description
 
 
+async def _clear_previous_load(db_handle, graph_id: str) -> str:
+    """Delete what an earlier load of *graph_id* left, returning its user rules.
+
+    A refresh -- from the UI or the SDK -- and a second connect of the same
+    database both load into the graph that is already there. Every write in
+    ``load_to_graph`` is a ``CREATE``, and a column is attached with ``MATCH
+    (t:Table {name: ...})``, so loading on top of an old graph doubled every
+    table and attached each new column to every table node of that name, old
+    ones included: a refresh that now finds ``orders`` in another schema would
+    hang its columns on the old ``orders`` too. So the graph is replaced, not
+    added to. The user's rules are kept: they live on its ``Database`` node and
+    are the one thing in it that does not come from the database.
+    """
+    if graph_id not in await db_handle.list_graphs():
+        return ""
+    old = db_handle.select_graph(graph_id)
+    # An earlier, doubled load may have left several Database nodes; take the
+    # rules from whichever has them.
+    result = await old.query(
+        """
+        MATCH (d:Database)
+        WHERE d.user_rules IS NOT NULL AND d.user_rules <> ''
+        RETURN d.user_rules
+        LIMIT 1
+        """
+    )
+    user_rules = result.result_set[0][0] if result.result_set else ""
+    await old.delete()
+    return user_rules
+
+
 async def load_to_graph(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
     graph_id: str,
     entities: dict,
@@ -29,8 +60,10 @@ async def load_to_graph(  # pylint: disable=too-many-arguments,too-many-position
     - batch_size: The size of the batch for embedding.
     - db_name: The name of the database.
     - db: Optional FalkorDB handle; falls back to the server singleton.
+
+    Replaces any graph already stored under *graph_id*, keeping only its user
+    rules (see ``_clear_previous_load``).
     """
-    graph = resolve_db(db).select_graph(graph_id)
     # Off-loop: these are blocking network calls, and this coroutine runs
     # inside the connect/refresh streaming responses. Running them directly
     # blocks the event loop, so those streams cannot emit keepalives while a
@@ -42,6 +75,14 @@ async def load_to_graph(  # pylint: disable=too-many-arguments,too-many-position
     # and refresh streams, so running them inline blocks the event loop and no
     # stream can emit keepalives while a schema loads.
     await asyncio.to_thread(create_combined_description, entities)
+    db_des = await asyncio.to_thread(
+        generate_db_description, db_name=db_name, table_names=list(entities.keys())
+    )
+
+    # Only now, with the provider calls that can fail behind us, is the old
+    # graph removed: a failure before this point leaves it as it was.
+    user_rules = await _clear_previous_load(resolve_db(db), graph_id)
+    graph = resolve_db(db).select_graph(graph_id)
 
     try:
         # Create vector indices
@@ -64,18 +105,16 @@ async def load_to_graph(  # pylint: disable=too-many-arguments,too-many-position
     except Exception as e:  # pylint: disable=broad-exception-caught
         print(f"Error creating vector indices: {str(e)}")
 
-    db_des = await asyncio.to_thread(
-        generate_db_description, db_name=db_name, table_names=list(entities.keys())
-    )
     await graph.query(
         """
         CREATE (d:Database {
             name: $db_name,
             description: $description,
-            url: $url
+            url: $url,
+            user_rules: $user_rules
         })
         """,
-        {"db_name": db_name, "description": db_des, "url": db_url},
+        {"db_name": db_name, "description": db_des, "url": db_url, "user_rules": user_rules},
     )
 
     for table_name, table_info in tqdm.tqdm(entities.items(), desc="Creating Graph Table Nodes"):
