@@ -30,7 +30,8 @@ permissions:
 jobs:
   # FalkorDB has no tag that tracks the newest 4.x or 6.x release, so look the
   # versions up on Docker Hub at the start of every run (see the script). The
-  # nightly tests only `edge`, and a manual run only the tag it was given.
+  # nightly tests only `edge`, a pull request only `latest`, and a manual run
+  # only the tag it was given; a push to main or staging tests all three.
   falkordb-versions:
     runs-on: ubuntu-latest
     outputs:
@@ -44,7 +45,7 @@ jobs:
     - name: Resolve FalkorDB tags
       id: resolve
       env:
-        FALKORDB_IMAGE_TAG: ${{ github.event.inputs.falkordb_image_tag || (github.event_name == 'schedule' && 'edge' || '') }}
+        FALKORDB_IMAGE_TAG: ${{ github.event.inputs.falkordb_image_tag || (github.event_name == 'schedule' && 'edge') || (github.event_name == 'pull_request' && 'latest') || '' }}
       run: |
         tags=$(python3 .github/scripts/falkordb_tags.py)
         echo "Testing against FalkorDB images: $tags"
@@ -59,6 +60,7 @@ jobs:
     timeout-minutes: 30
     # One run per FalkorDB line QueryWeaver supports: the newest 4.x, the newest
     # 6.x and `latest`, as resolved by the falkordb-versions job.
+    # A pull request tests only `latest`; a push tests all three.
     strategy:
       fail-fast: false
       matrix:
